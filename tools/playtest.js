@@ -6,7 +6,10 @@
 //   node tools/playtest.js allies     ally price rises with each buy and falls back when allies die
 //   node tools/playtest.js looks      every fish has a look and draws without an error
 //   node tools/playtest.js look       Settings → Look: four looks, saved, the dark look's short radar
+//   node tools/playtest.js scenery    divers and shipwrecks: placed, drawn in every look, off with Background items
 //   node tools/playtest.js seafull    every level has food and predators; small fish do not bite you
+//   node tools/playtest.js diet       allies eat only what you could, big chum, meals per level, level 9 open water
+//   node tools/playtest.js baitballs  bait balls grow with level, tighten near danger, stay edible
 //   node tools/playtest.js smoke [s]  play for s seconds (default 20) and report page errors
 //
 // Needs Playwright. In this environment it is preinstalled; the script looks in the global
@@ -612,6 +615,96 @@ async function backgroundItems(browser, url) {
   await p.close();
 }
 
+// Divers and shipwrecks (js/scenery.js): background items, scenery only.
+async function scenery(browser, url) {
+  const ctx = await startRun(browser, url, 0, 1024, 768);
+  const p = ctx.page;
+  const read = function () { return p.evaluate(function () { return window.FishGame.debugScenery(); }); };
+  await p.waitForTimeout(600);
+  const first = await read();
+  check('a diver is on screen at the start of level 1', first.drawn.divers >= 1, 'drawn ' + first.drawn.divers + ' of ' + first.divers.length);
+  check('divers and shipwrecks are not creatures (nothing can eat or bite them)',
+    GAME_DATA.SPECIES.every(function (sp) { return !/^(diver|wreck|shipwreck)$/.test(sp.shape); }), 'no species has a diver or wreck shape');
+  await p.waitForTimeout(1500);
+  const later = await read();
+  check('divers swim', Math.abs(later.divers[0].x - first.divers[0].x) > 5, 'x ' + first.divers[0].x.toFixed(0) + ' -> ' + later.divers[0].x.toFixed(0));
+
+  // Levels 1 and 20: visit a wreck and a diver; check they are drawn, the wreck is on the bed and divers are in the water.
+  for (const size of [0, 400]) {
+    if (size) await p.evaluate(function (s) { window.FishGame.debugSetSize(s); }, size);
+    await p.waitForTimeout(300);
+    const s = await read();
+    const where = await p.evaluate(function (s) {
+      const g = window.FishGame;
+      return { level: g.state().level, H: g.state().H,
+        off: Math.max.apply(null, s.wrecks.map(function (w) { return Math.abs(w.y - g.bedAt(w.x)); })),
+        wet: s.divers.every(function (d) { return d.y > g.surfAt(d.x) + 60 && d.y < g.bedAt(d.x) - 60; }) };
+    }, s);
+    check('level ' + where.level + ': shipwrecks lie on the seabed and divers are between surface and bed',
+      s.wrecks.length >= 1 && s.divers.length >= 3 && where.off < 100 && where.wet,
+      s.wrecks.length + ' wrecks (at most ' + where.off.toFixed(0) + ' from the bed line), ' + s.divers.length + ' divers');
+    await p.evaluate(function (w) { window.FishGame.debugMove(w.x, w.y - 120); }, s.wrecks[0]);
+    await p.waitForTimeout(400);
+    const atWreck = (await read()).drawn.wrecks;
+    const d = (await read()).divers[1];
+    await p.evaluate(function (d) { window.FishGame.debugMove(d.x, d.y); }, d);
+    await p.waitForTimeout(300);
+    const atDiver = (await read()).drawn.divers;
+    check('level ' + where.level + ': a shipwreck and a diver are drawn when you visit them', atWreck >= 1 && atDiver >= 1,
+      'wrecks drawn ' + atWreck + ', divers drawn ' + atDiver);
+  }
+
+  // Each look paints both, in its own colours, without an error; and the cost of drawing one of each.
+  const art = await p.evaluate(function () {
+    const c = document.createElement('canvas'); c.width = 800; c.height = 600; const g = c.getContext('2d');
+    const bed = function () { return 500; };
+    const list = window.FishScenery.make({ W: 2400, H: 2000 }, bed);
+    list.wrecks = [Object.assign(list.wrecks[0], { x: 400, y: 500, angle: 0 })];
+    list.divers = [Object.assign(list.divers[0], { x0: 400, y0: 200 })];
+    const out = {};
+    ['real', 'pastel', 'ink', 'dark'].forEach(function (look) {
+      const env = { look: look, t: 0, scale: 1, camX: 400, camY: 300, halfW: 400, halfH: 300, viewX: function (x) { return x; }, bedY: bed,
+        surfY: function () { return 0; }, darkness: function () { return look === 'dark' ? 0.6 : 0; },
+        hexMix: function (a, b, t) { return '#' + [1, 3, 5].map(function (i) { return ('0' + Math.round(parseInt(a.substr(i, 2), 16) * (1 - t) + parseInt(b.substr(i, 2), 16) * t).toString(16)).slice(-2); }).join(''); } };
+      const sum = function () { const d = g.getImageData(0, 0, 800, 600).data; let n = 0, v = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 200) { n++; v += d[i] + d[i + 1] + d[i + 2]; } return { n: n, mean: Math.round(v / 3 / Math.max(1, n)) }; };
+      g.clearRect(0, 0, 800, 600); window.FishScenery.drawWrecks(g, list, env); const w = sum();
+      g.clearRect(0, 0, 800, 600); window.FishScenery.drawDivers(g, list, env); const dv = sum();
+      const t0 = performance.now();
+      for (let i = 0; i < 200; i++) { window.FishScenery.drawWrecks(g, list, env); window.FishScenery.drawDivers(g, list, env); }
+      g.getImageData(0, 0, 1, 1);
+      out[look] = { wreck: w, diver: dv, ms: (performance.now() - t0) / 200 };
+    });
+    return out;
+  });
+  const looks = Object.keys(art);
+  check('all four looks paint a shipwreck and a diver', looks.every(function (k) { return art[k].wreck.n > 5000 && art[k].diver.n > 800; }),
+    looks.map(function (k) { return k + ': wreck ' + art[k].wreck.n + 'px tone ' + art[k].wreck.mean + ', diver ' + art[k].diver.n + 'px'; }).join('; '));
+  check('the dark look shades them', art.dark.wreck.mean < art.real.wreck.mean, 'tone ' + art.dark.wreck.mean + ' against ' + art.real.wreck.mean);
+  check('one shipwreck and one diver cost under 2 ms a frame', looks.every(function (k) { return art[k].ms < 2; }),
+    looks.map(function (k) { return k + ' ' + art[k].ms.toFixed(2) + ' ms'; }).join(', '));
+
+  await p.click('#gear');
+  await p.waitForTimeout(300);
+  await p.evaluate(function () { document.querySelectorAll('#panel details').forEach(function (d) { d.open = true; }); });
+  const listed = await p.evaluate(function () { return document.querySelector('#bg-fold .bg-list').textContent; });
+  check('Settings → Background items lists the divers and shipwrecks', /scuba/i.test(listed) && /shipwreck|wreck/i.test(listed));
+  await p.click('#bg-toggle');
+  await p.click('#panel-close');
+  await p.waitForTimeout(400);
+  const off = await read();
+  check('background items off: no divers or shipwrecks are drawn', off.drawn.wrecks === 0 && off.drawn.divers === 0, JSON.stringify(off.drawn));
+  await p.click('#gear');
+  await p.click('#bg-toggle');
+  await p.click('#panel-close');
+  await p.evaluate(function (d) { window.FishGame.debugMove(d.x, d.y); }, (await read()).divers[1]);
+  await p.waitForTimeout(400);
+  const on = await read();
+  check('background items on again: they are back', on.drawn.divers >= 1, JSON.stringify(on.drawn));
+  const errs = await p.evaluate(function () { return window.FishGame.loopErrors(); });
+  check('no page errors (scenery)', ctx.errors.length === 0 && errs.length === 0, ctx.errors.concat(errs).join(' | '));
+  await p.close();
+}
+
 // Creatures (v0.11): turtles, crabs, jellyfish and gulls live in the sea. Jellyfish sting, crabs stay on the bed.
 async function creatures(browser, url) {
   const ctx = await startRun(browser, url, 0, 1024, 768);
@@ -867,6 +960,83 @@ async function seaFull(browser, url) {
   await p.close();
 }
 
+// Bait balls: they grow with level, stay edible, draw together near danger, do not bite, and can still be eaten.
+async function baitBalls(browser, url) {
+  const ctx = await startRun(browser, url, 0, 1024, 768);
+  const p = ctx.page;
+  const balls = function () { return p.evaluate(function () { return window.FishGame.debugBalls(); }); };
+  const setLevel = async function (n) {
+    await p.evaluate(function (g) { window.FishGame.debugSetSize(g); }, GAME_DATA.GOALS[n - 2] + 0.5);
+    await p.waitForTimeout(8000);   // the calm, then a few refills
+    // A ball only grows off the screen: swim half the sea away and let it fill.
+    await p.evaluate(function () { const g = window.FishGame, t = g.state(); g.debugMove(t.px + t.W / 2, t.player.y); });
+    await p.waitForTimeout(4000);
+  };
+  await p.evaluate(function () { localStorage.setItem('fish_difficulty', 'calm'); });
+  await p.reload(); await p.click('#btn-play'); await p.waitForTimeout(300);
+  const l1 = await balls();
+  check('no bait balls on level 1', l1.target === 0 && l1.balls.length === 0, 'balls ' + l1.balls.length);
+  const rows = [];
+  let grows = true, edible = true, last = 0;
+  for (const n of [4, 9, 15, 19]) {
+    await setLevel(n);
+    const b = await balls();
+    const sizes = b.balls.map(function (q) { return q.n; });
+    const big = sizes.length ? Math.max.apply(null, sizes) : 0;
+    rows.push('L' + n + ' target ' + b.target + ' balls ' + b.balls.map(function (q) { return q.n + ' ' + q.species; }).join(' + '));
+    if (b.balls.length < 1 || b.target <= last || big < b.target * 0.7) grows = false;   // predators thin a ball between top-ups
+    last = b.target;
+    b.balls.forEach(function (q) { if (q.minSize < b.size * b.floor * 0.99 || q.maxSize > b.size * 0.87) edible = false; });
+  }
+  check('bait balls hold more fish at larger levels', grows, rows.join('; '));
+  check('every fish in a bait ball is a size you can eat (levels 4, 9, 15, 19)', edible);
+  // Fast-forward a minute so the sea is full, then count the fish.
+  const fish = await p.evaluate(function () { const g = window.FishGame; g.debugSim(true); g.debugStep(0.05, 1200); const n = g.state().census.fish; g.debugSim(false); return n; });
+  const want = (GAME_DATA.TUNING.fishBase + GAME_DATA.TUNING.fishPerLevel * 19) * 12;
+  check('bait balls do not add much to the number of fish (within 10% of the quota)', fish <= want * 1.1, 'fish ' + fish + ', quota ' + want);
+
+  // Danger: keep your distance, then come close.
+  await setLevel(19);
+  const hold = async function (dx, ms) {
+    for (let t = 0; t < ms; t += 100) {
+      await p.evaluate(function (d) { const b = window.FishGame.debugBalls().balls[0]; if (b) window.FishGame.debugMove(b.x - d, b.y); }, dx);
+      await p.waitForTimeout(100);
+    }
+    return (await balls()).balls[0];
+  };
+  let calm, near;
+  for (let tries = 0; tries < 4; tries++) {   // a passing hunting fish can alert the "calm" ball: try a fresh one
+    await p.evaluate(function () { window.FishGame.debugSpawnBall(3000); });
+    calm = await hold(3000, 6000);
+    near = await hold(700, 3000);
+    if (!calm.alert) break;
+  }
+  check('a bait ball draws in and turns together when you come near',
+    !calm.alert && near.alert && near.spread < calm.spread * 0.8 && near.aligned > 0.6 && near.miss > 0,
+    'spread (fish lengths) ' + calm.spread.toFixed(2) + ' -> ' + near.spread.toFixed(2) + ', heading alignment ' + near.aligned.toFixed(2) + ', miss chance ' + near.miss.toFixed(2) + ', alert ' + calm.alert + ' -> ' + near.alert);
+
+  // Swim in the middle of it: ball fish never bite you, and you can still eat them.
+  await p.evaluate(function () { localStorage.setItem('fish_difficulty', 'medium'); });
+  await p.reload(); await p.click('#btn-play'); await p.waitForTimeout(300);
+  await setLevel(9);
+  await p.evaluate(function () { window.FishGame.debugSpawnBall(100); });
+  const read = function () {
+    return p.evaluate(function () { const s = window.FishGame.debugStats(), b = window.FishGame.debugBalls().balls[0];
+      const by = {}; if (b) by[b.species] = 0;
+      return { caught: window.FishGame.debugBalls().caught, species: b && b.species, n: b ? b.n : 0, miss: b ? b.miss : 0, dmg: (window.FishData.SPECIES.filter(function (x) { return b && x.id === b.species; }).map(function (x) { return s.stats.dmgBy[x.name] || 0; })[0]) || 0 }; });
+  };
+  const before = await read();
+  let after = before, secs = 0;
+  // Bites miss and a fish takes a few, so keep at it until one is caught (25 s at most).
+  while (secs < 25 && after.caught === before.caught) { await hold(0, 1000); secs++; after = await read(); }
+  check('you can still eat fish from a bait ball, and they do not bite you', after.caught > before.caught && after.dmg === before.dmg,
+    'caught one after ' + secs + ' s, ' + before.species + ' ball ' + before.n + ' -> ' + after.n + ', caught from balls ' + before.caught + ' -> ' + after.caught + ', damage from them ' + (after.dmg - before.dmg));
+  check('after you catch one, most bites on that ball miss for a while', after.miss >= 0.9, 'miss chance ' + before.miss.toFixed(2) + ' -> ' + after.miss.toFixed(2));
+  await p.evaluate(function () { localStorage.removeItem('fish_difficulty'); });
+  check('no page errors (bait balls)', ctx.errors.length === 0, ctx.errors.join(' | '));
+  await p.close();
+}
+
 // v0.13 Settings → Look: four looks; the choice is saved; each draws without an error; the dark look's radar is short
 // in the deep and unlimited near the surface on an early level.
 async function lookChoice(browser, url) {
@@ -898,6 +1068,110 @@ async function lookChoice(browser, url) {
     near === -1 && far.radar > 0 && far.radar < far.W / 3, 'level 1 radar ' + near + ', level 15 by the seabed ' + Math.round(far.radar) + ' of a sea ' + far.W + ' wide' + deep);
   await p.evaluate(function () { localStorage.removeItem('fish_look'); });
   await p.close();
+}
+
+// Your school and allies eat only what you could; big chum from level 5; a level takes twice the meals of the last;
+// level 9 has more open water.
+async function diet(browser, url) {
+  const ctx = await startRun(browser, url, 0, 1024, 768);
+  const p = ctx.page;
+  // Each trial takes the sea out and puts in only the fish it is about, so chance meetings cannot decide it.
+  const trial = function (size, setup) {
+    return p.evaluate(function (a) {
+      const G = window.FishGame;
+      G.debugSim(true); G.debugNewRun('medium');
+      if (a.size) G.debugSetSize(a.size);
+      const P = G.state().size;
+      const ally = a.setup.ally === false ? null : G.debugPlace({ ally: true, dx: 150 });
+      // The meal sits on the ally, away from you, so only the ally can reach it.
+      const f = Object.assign({ dx: 150 }, a.setup.meal);
+      f.size = f.share * P;
+      const id = G.debugPlace(f);
+      if (a.setup.contact) return G.debugTrial({ what: 'contact', id: id });
+      const out = G.debugTrial({ what: 'step', ids: [ally, id], steps: a.setup.steps || 3, hold: true });
+      return { ate: out.fish[1].dead, hurt: out.fish[1].hurt, gain: out.gain };
+    }, { size: size, setup: setup });
+  };
+  const L5 = GAME_DATA.GOALS[3] + 0.5, L2 = GAME_DATA.GOALS[0] + 0.5;
+  const small = await trial(L5, { meal: { share: 0.1, biteT: 99 } });
+  check('an ally does not eat a fish under your eating floor', !small.ate && !small.hurt && small.gain === 0, JSON.stringify(small));
+  const own = await trial(L5, { meal: { share: 0.6, own: true, biteT: 99 } });
+  check('an ally does not eat your own species', !own.ate && !own.hurt && own.gain === 0, JSON.stringify(own));
+  const fair = await trial(L5, { meal: { share: 0.55, biteT: 99 }, steps: 240 });
+  check('an ally still eats a fish you could eat, and it feeds you', fair.ate && fair.gain > 0, JSON.stringify(fair));
+  const defend = await trial(L5, { meal: { share: 0.1 }, steps: 90 });
+  check('an ally bites back at a small fish that bites it, and it feeds you nothing', (defend.ate || defend.hurt) && defend.gain === 0, JSON.stringify(defend));
+  const plankton = await trial(L5, { meal: { share: 0.01, food: true } });
+  check('from level 5 an ally leaves small chum alone', !plankton.ate && plankton.gain === 0, JSON.stringify(plankton));
+  const chunk = await trial(L5, { meal: { share: 0.2, food: true, big: true } });
+  check('from level 5 an ally eats big chum', chunk.ate && chunk.gain > 0, JSON.stringify(chunk));
+  const early = await trial(L2, { meal: { share: 0.05, food: true } });
+  check('up to level 4 an ally still eats chum', early.ate && early.gain > 0, JSON.stringify(early));
+  const mySmall = await trial(L5, { ally: false, contact: true, meal: { dx: 0, share: 0.01, food: true } });
+  const myBig = await trial(L5, { ally: false, contact: true, meal: { dx: 0, share: 0.2, food: true, big: true } });
+  check('from level 5 you eat big chum but not small chum', !mySmall.ate && myBig.ate && myBig.gain > 0, 'small ' + JSON.stringify(mySmall) + ' big ' + JSON.stringify(myBig));
+
+  // A fish of size 0.9 x yours, killed at level 5, leaves chunks drawn longer than ordinary chum.
+  const drop = await p.evaluate(function (size) {
+    const G = window.FishGame;
+    G.debugNewRun('medium'); G.debugSetSize(size);
+    const id = G.debugPlace({ dx: 0, size: size * 0.9, biteT: 99 });
+    // Bite it until it is gone: your own bite drops the chum.
+    for (let i = 0; i < 200; i++) if (G.debugTrial({ what: 'contact', id: id, keep: true }).ate) break;
+    const sizes = G.debugSense(2000).things.filter(function (t) { return t.chum; }).map(function (t) { return { size: t.size, len: t.len, edible: t.edible }; });
+    return { sizes: sizes, P: G.state().size };
+  }, L5);
+  check('a big fish leaves bigger, edible chum at level 5', drop.sizes.length > 0 && drop.sizes.every(function (c) { return c.edible && c.len > 3 * (10 + 0.6 * 10); }),
+    drop.sizes.map(function (c) { return c.size.toFixed(1) + ' (' + Math.round(c.len) + ' long)'; }).join(', ') + ' for size ' + drop.P.toFixed(1));
+
+  // Meals: the same fish gives half as much on each level up (expFactor), food too.
+  const gains = await p.evaluate(function (goals) {
+    const G = window.FishGame, out = [];
+    G.debugNewRun('medium');
+    [1, 2, 3, 6].forEach(function (n) {
+      if (n > 1) G.debugSetSize(goals[n - 2] + 0.001);
+      const fish = G.debugPlace({ dx: 500, size: 1 }), food = G.debugPlace({ dx: 500, size: 0.5, food: true });
+      out.push({ n: n, level: G.state().level, fish: G.debugTrial({ what: 'meal', id: fish }), food: G.debugTrial({ what: 'meal', id: food }) });
+    });
+    return out;
+  }, GAME_DATA.GOALS);
+  const want = gains.map(function (g) {
+    const info = GAME_DATA.levelInfo(g.n), t = GAME_DATA.TUNING;
+    return Math.min(Math.max(0.25, info.meal / t.mealDiv), info.meal / t.mealMin) / Math.pow(t.expFactor, g.n - 1);
+  });
+  check('each level halves what a meal gives (expFactor ' + GAME_DATA.TUNING.expFactor + ')',
+    GAME_DATA.TUNING.expFactor === 2 && gains.every(function (g, i) { return g.level === g.n && Math.abs(g.fish - want[i]) < 1e-9 && Math.abs(g.food - 0.2 / Math.pow(2, g.n - 1)) < 1e-9; }),
+    gains.map(function (g) { return 'L' + g.level + ' fish ' + g.fish.toPrecision(3) + ' food ' + g.food.toPrecision(3); }).join('; '));
+  const old = gameData({ expFactor: 1 });
+  check('expFactor can be tuned back to 1', old.TUNING.expFactor === 1, '');
+  check('no page errors (diet)', ctx.errors.length === 0, ctx.errors.join(' | '));
+  await p.close();
+
+  // Level 9: arriving with level 8's sea, the surplus swims away; enough fish stay to level on.
+  const nctx = await startRun(browser, url, 0, 1024, 768);
+  const n9 = await nctx.page.evaluate(function (goals) {
+    const G = window.FishGame, t = [];
+    G.debugSim(true); G.debugNewRun('medium');
+    // Refills with you swimming a third of the sea between batches, as fish only come and go away from you.
+    const swim = function () {
+      let c;
+      for (let i = 0; i < 9; i++) {
+        const s = G.state();
+        G.debugMove(s.px + s.W / 3, s.H / 2);
+        c = G.debugTrial({ what: 'refill', times: 10 });
+      }
+      return c;
+    };
+    G.debugSetSize(goals[6] + 0.001);
+    const eight = swim();
+    G.debugSetSize(goals[7] + 0.001);
+    const nine = swim();
+    return { level: G.state().level, eight: eight, nine: nine };
+  }, GAME_DATA.GOALS);
+  check('level 9 has fewer fish than level 8, with plenty to eat', n9.level === 9 && n9.nine.fish < 0.75 * n9.eight.fish && n9.nine.edible >= 100,
+    'level 8 fish ' + n9.eight.fish + ' (edible ' + n9.eight.edible + '), level 9 fish ' + n9.nine.fish + ' (edible ' + n9.nine.edible + ', threats ' + n9.nine.threat + ')');
+  check('no page errors (level 9)', nctx.errors.length === 0, nctx.errors.join(' | '));
+  await nctx.page.close();
 }
 
 async function smoke(browser, url, seconds) {
@@ -942,10 +1216,12 @@ async function smoke(browser, url, seconds) {
     if (which === 'all' || which === 'buttons') await buttonsAndMap(browser, url);
     if (which === 'all' || which === 'smooth') await smoothness(browser, url);
     if (which === 'all' || which === 'looks') await looks(browser, url);
+    if (which === 'all' || which === 'scenery') await scenery(browser, url);
     if (which === 'all' || which === 'look') await lookChoice(browser, url);
     if (which === 'all' || which === 'seafull') await seaFull(browser, url);
+    if (which === 'all' || which === 'diet') await diet(browser, url);
     if (which === 'all' || which === 'smoke') await smoke(browser, url, which === 'smoke' ? secs : 10);
-    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
+    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'scenery', 'diet', 'baitballs', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
   } catch (e) {
     check('harness error', false, e.message.split('\n')[0]);
   } finally {

@@ -532,6 +532,7 @@
     r.birds = makeBirds(r.info);
     r.flora = makeFlora(r.info);
     r.reef = makeReef(r.info);
+    r.scenery = FishScenery.make(r.info, bedY);   // divers and shipwrecks (js/scenery.js)
     syncForest();
     r.vx = 0;
     r.vy = 0;
@@ -612,13 +613,19 @@
   var CHUM = { id: 'chum', name: 'Chum', kind: 'food', temper: 'docile', shape: 'plankton', size: 0.6, speed: 20, col: '#ffb4a2' };
 
   // A fish of size 4 or more leaves chum behind when it dies. Chum draws small fish in to feed and school.
+  // From level 5 a big fish (relative to you) leaves two big chunks instead: they are drawn larger and you can still eat
+  // them. A chunk is BIG_CHUM_SHARE of the dead fish's size (at most BIG_CHUM_MAX of yours), and counts as big while it
+  // is at least BIG_CHUM_MIN of your size, so it comes from a fish of at least three quarters your size.
+  var BIG_CHUM_SHARE = 0.2, BIG_CHUM_MIN = 0.15, BIG_CHUM_MAX = 0.4;
   function dropChum(n) {
     if (n.sp.kind === 'food' || n.size < 4) return;
     if ((run.chumN || 0) >= CHUM_CAP) return;   // v0.13: the sea holds at most CHUM_CAP bits (it reached thousands later on)
-    var count = Math.min(12, Math.max(1, Math.round(n.size / 4)));   // bits: about a quarter of its size, in pieces
+    var bit = Math.min(n.size * BIG_CHUM_SHARE, run.size * BIG_CHUM_MAX);
+    var big = run.info.n > FOOD_LAST_LEVEL && bit >= run.size * BIG_CHUM_MIN;
+    var count = big ? 2 : Math.min(12, Math.max(1, Math.round(n.size / 4)));   // bits: about a quarter of its size, in pieces
     for (var i = 0; i < count; i++) {
       run.npcs.push({
-        sp: CHUM, x: n.x + rand(-40, 40), y: n.y + rand(-40, 40), vx: 0, vy: 0, size: CHUM.size,
+        sp: CHUM, x: n.x + rand(-40, 40), y: n.y + rand(-40, 40), vx: 0, vy: 0, size: big ? bit : CHUM.size, big: big,
         spd: 1, facing: 1, t: rand(0, 6), anchor: { x: n.x, y: n.y }, tgt: null, tT: 0, cool: 0,
         lunge: 0, lx: 0, ly: 0, locked: false, lockT: 0, dead: false, hp: 1, maxHp: 1, biteT: 0, life: 25
       });
@@ -748,11 +755,11 @@
     if (!run || mode !== 'play' || paused) return;
     if (followers().length === 0) { floatText(run.x, run.y, 'No allies'); return; }
     if ((run.cmdCd || 0) > 0) { floatText(run.x, run.y, 'Ready in ' + Math.ceil(run.cmdCd) + 's'); return; }
-    var tgt = run.lastBit && !run.lastBit.dead && !run.lastBit.pod && distW(run.lastBit, run) < 400 ? run.lastBit : null;
+    var tgt = run.lastBit && !run.lastBit.dead && !run.lastBit.pod && distW(run.lastBit, run) < 400 && podMayBite(run.lastBit) ? run.lastBit : null;
     if (!tgt) {
       var best = 300;
       run.npcs.forEach(function (o) {
-        if (o.ally || o.pod || o.dead || o.sp.kind === 'food' || o.sp.kind === 'harmless') return;
+        if (o.ally || o.pod || o.dead || o.sp.kind === 'food' || o.sp.kind === 'harmless' || !podMayBite(o)) return;
         var d = distW(o, run);
         if (d < best) { best = d; tgt = o; }
       });
@@ -764,6 +771,16 @@
     FishSound.play('eat');
   }
 
+  // Your school, allies and friends eat only what you could: the same food rule and eating floor, never your own
+  // species or a stinger. They may still bite back at a fish that has bitten one of them in the last DEFEND_S seconds
+  // (a kill made that way feeds you nothing).
+  var DEFEND_S = 4;
+  function podEdible(o) {
+    if (o.sp.kind === 'food') return canEatFood(o);
+    return o.sp.kind !== 'harmless' && !o.sp.sting && o.sp.id !== playerDesc().id && o.size >= run.size * edibleMin();
+  }
+  function podMayBite(o) { return podEdible(o) || (o.sp.kind !== 'food' && o.foeT !== undefined && run.t - o.foeT < DEFEND_S); }
+
   // An ally's meal feeds you: half of what you would get from the same meal (v0.10).
   // Growth is checked after the NPC update, not here, so a level change cannot happen mid-loop.
   var ALLY_SHARE = 0.5;
@@ -771,7 +788,7 @@
     var r = run, gain = mealGain(meal) * ALLY_SHARE;
     r.size += gain;
     r.growPending = true;
-    floatText(meal.x, meal.y, '+' + gain.toFixed(1));
+    floatText(meal.x, meal.y, '+' + gainText(gain));
   }
 
   // v0.13: advance a fish's tail-beat phase (drawn by FishArt): faster when it swims hard, slower when it is big.
@@ -807,10 +824,10 @@
     // v0.10: values decide. Run from a fish that out-fights this one (attack x health); go for one it can beat.
     // The bites come from the fight loop in update(), so this only steers.
     var big = findNear(n, 260, function (o) { return !o.pod && canBite(o.sp) && fightPower(o) > fightPower(n); });
-    var prey = big || away ? null : findNear(n, 220, function (o) { return !o.pod && o.sp.kind !== 'food' && o.sp.kind !== 'harmless' && fightPower(o) <= fightPower(n) && (!n.ally || nearYou(o)); });
+    var prey = big || away ? null : findNear(n, 220, function (o) { return !o.pod && o.sp.kind !== 'food' && o.sp.kind !== 'harmless' && fightPower(o) <= fightPower(n) && podMayBite(o) && (!n.ally || nearYou(o)); });
     var cmd = n.ally && r.cmd && !r.cmd.target.dead ? r.cmd.target : null;   // v0.11: Attack overrides running and foraging
     if (cmd) { big = null; prey = cmd; }
-    var food = big || prey || away || !n.ally ? null : findFeed(n, nearYou);
+    var food = big || prey || away || !n.ally ? null : findFeed(n, function (o) { return nearYou(o) && podEdible(o); });
     var tx, ty, s;
     if (big) {
       var bdx = dxW(n.x, big.x), bdy = n.y - big.y, bd = Math.hypot(bdx, bdy) || 1;
@@ -841,15 +858,16 @@
 
   // A school fish that is bitten calls on its schoolmates. Nearby schoolmates bite back at the attacker.
   function schoolDefend(victim, attacker) {
-    if (!victim.sp.school) return;
+    if (!victim.sp.school || victim.ball) return;   // bait balls defend by their shape, not by biting
     var r = run, isPlayer = attacker === null;
     var ax = isPlayer ? r.x : attacker.x, ay = isPlayer ? r.y : attacker.y;
     for (var i = 0; i < r.npcs.length; i++) {
       var o = r.npcs[i];
-      if (o === victim || o === attacker || o.dead || o.sp !== victim.sp || o.biteT > 0) continue;
+      if (o === victim || o === attacker || o.dead || o.sp !== victim.sp || o.biteT > 0 || o.ball) continue;
       if (distW(o, victim) > 220 || distXY(o.x, o.y, ax, ay) > 260) continue;
       if (isPlayer && o.size < r.size * TUNE.nibbleMin) continue;   // v0.13: too small to take you on
       o.biteT = STRIKE_S;
+      if (attacker && attacker.pod) o.foeT = r.t;   // it bit one of yours, so yours may bite it
       var dmg = atkOf(o.size);
       if (isPlayer) { hurt(o, dmg); continue; }
       attacker.hp -= dmg;
@@ -902,6 +920,165 @@
     var keep = ok || function () { return true; };
     return findNear(n, 260, function (o) { return o.sp === CHUM && keep(o); }) ||
       findNear(n, 180, function (o) { return o.sp.kind === 'food' && keep(o); });
+  }
+
+  // ---------- bait balls ----------
+  // Family request: "at larger levels the smaller bait fish should swim in larger and larger balls, to be more
+  // defensive". From level BALL.from the sea holds BALL.count balls of small wild schooling fish (by species data),
+  // and a ball holds more fish each level. The spawner's size bands pick almost no schooling fish above level 11, so
+  // balls are placed by level, and their members are kept inside what you can eat (edibleMin). Members come out of the
+  // normal fish quota: far-off prey swim away to make room. Ball fish do not bite; their defence is the ball itself.
+  var BALL = {
+    from: 3,          // first level with balls
+    count: 2,         // balls in the sea
+    base: 4, perLevel: 2, max: 36,   // fish in a ball: base + perLevel x level, at most max
+    species: 6,       // a bait species is a schooling prey fish of at most this listed size
+    spread: 0.38,     // calm radius = this x fish length x sqrt(fish in the ball)
+    tight: 0.55,      // an alert ball draws in to this share of its calm radius
+    alert: 300,       // you or a predator within this of the ball's edge alerts it
+    hold: 1.5,        // seconds a ball stays alert after the danger leaves
+    missPer: 0.012, missMax: 0.45,  // chance a bite on a fish in an alert ball misses: missPer x fish, at most missMax
+    spook: 8, spookMiss: 0.9        // after you eat one, the ball is wary for spook seconds and most bites miss
+  };
+  function ballTarget(n) { return n < BALL.from ? 0 : Math.min(BALL.max, BALL.base + BALL.perLevel * n); }
+  function isBait(sp) { return !!sp.school && sp.kind === 'prey' && sp.size <= BALL.species; }
+  function ballMiss(b) {
+    if (!b || b.n < 5) return 0;
+    if (b.spook > 0) return BALL.spookMiss;
+    return b.alert > 0 ? Math.min(BALL.missMax, BALL.missPer * b.n) : 0;
+  }
+  // Does a bite on this fish miss? Only inside an alert ball; a straggler has no protection.
+  function ballDodge(o) { var b = o.ball; return !!b && distW(o, b) < b.R * 1.6 && Math.random() < ballMiss(b); }
+
+  // Keep a ball fish edible as you grow (or shrink, after a lost life).
+  function ballFit(o) {
+    var floor = Math.max(0.25, edibleMin()) * run.size, top = 0.86 * run.size;
+    if (o.size >= floor * 1.005 && o.size <= top) return;
+    o.size = clamp(o.size, floor * 1.02, top);
+    o.maxHp = maxHpOf(o.size); o.hp = Math.min(o.hp, o.maxHp);
+  }
+
+  // Once a frame, before the fish move: each ball's centre, size and shared heading. One search a ball for danger.
+  function updateBalls(dt) {
+    var r = run, balls = r.balls || (r.balls = []), i, o, b;
+    if (!balls.length) return;
+    for (i = 0; i < balls.length; i++) { b = balls[i]; b.n = 0; b.sx = 0; b.sy = 0; b.len = 0; b.size = 0; }
+    for (i = 0; i < r.npcs.length; i++) {
+      o = r.npcs[i]; b = o.ball;
+      if (o.dead) continue;
+      if (!b) {   // a loose fish of the same kind joins a ball it meets
+        for (var j = 0; j < balls.length; j++) {
+          b = balls[j];
+          // Only a fish already of a size you can eat joins: joining must not grow a tiny fish into food.
+          if (o.sp === b.sp && !o.pod && !o.ally && o.size >= r.size * Math.max(0.25, edibleMin()) && o.size <= r.size * 0.86 &&
+              b.size_ < ballTarget(r.info.n) && distW(o, b) < b.R + 200) { joinBall(o, b); b.size_++; break; }
+        }
+        b = o.ball;
+        if (!b) continue;
+      }
+      if (o.pod || o.ally) { o.ball = null; continue; }
+      ballFit(o);
+      if (!b.n) { b.rx = o.x; b.ry = o.y; }
+      b.n++; b.sx += dxW(o.x, b.rx); b.sy += o.y - b.ry; b.len += lenFor(o.size, o.sp.shape); b.size += o.size;
+    }
+    r.balls = balls.filter(function (q) { return q.n > 0; });
+    r.balls.forEach(function (q) {
+      q.size_ = q.n;
+      q.x = wrapX(q.rx + q.sx / q.n); q.y = q.ry + q.sy / q.n;
+      var len = q.len / q.n, size = q.size / q.n, fx = 0, fy = 0;
+      var calmR = BALL.spread * len * Math.sqrt(q.n), reach = BALL.alert + calmR;
+      var danger = function (d) {
+        var dx = dxW(q.x, d.x), dy = q.y - d.y, l = Math.hypot(dx, dy) || 1;
+        if (l < reach) { fx += dx / l; fy += dy / l; q.alert = BALL.hold; }
+      };
+      q.alert = Math.max(0, q.alert - dt);
+      q.spook = Math.max(0, (q.spook || 0) - dt);
+      if (!r.hidden) danger(r);
+      eachNear(q, reach, function (p) {
+        if (!p.dead && !p.ball && (p.sp.kind === 'hunter' || p.sp.kind === 'ambush') && p.size >= size * 1.15) danger(p);
+      });
+      q.R = calmR * (q.alert > 0 ? BALL.tight : 1);
+      var speed = q.sp.speed * (1 + 0.03 * (r.info.n - 1)) * (1 + Math.min(0.4, size / 250)), wx, wy;
+      if (fx || fy) { var fl = Math.hypot(fx, fy) || 1; q.dir = Math.atan2(fy / fl, fx / fl); }
+      else q.dir += dt * 0.25;
+      var pace = speed * (q.alert > 0 ? 1.15 : 0.35);
+      wx = Math.cos(q.dir) * pace; wy = Math.sin(q.dir) * pace * (q.alert > 0 ? 1 : 0.4);
+      var low = bedY(q.x) - q.R - 40, high = q.R + 60;   // stay off the seabed and the surface
+      if (q.y > low) wy = -pace * 0.6; else if (q.y < high) wy = pace * 0.6;
+      var turn = Math.min(1, dt * 4);
+      q.vx += (wx - q.vx) * turn; q.vy += (wy - q.vy) * turn;
+      q.speed = speed;
+      // The ball turns over slowly (quicker when alert), never faster than its fish can swim round it.
+      q.turned = (q.turned || 0) + dt * Math.min(q.alert > 0 ? 1.4 : 0.5, speed * 0.5 / Math.max(1, q.R));
+    });
+  }
+
+  function joinBall(o, b) { o.ball = b; o.ba = rand(0, Math.PI * 2); o.br = Math.sqrt(Math.random()); }
+
+  // Where a ball fish wants to go: the ball's own velocity, plus a pull to its place in the slowly turning ball.
+  function ballSteer(n) {
+    var b = n.ball, a = n.ba + (b.turned || 0);
+    var gx = dxW(b.x, n.x) + Math.cos(a) * n.br * b.R, gy = b.y - n.y + Math.sin(a) * n.br * b.R * 0.75;
+    var cx = gx * 2, cy = gy * 2, c = Math.hypot(cx, cy), cap = b.speed * 1.2;
+    if (c > cap) { cx *= cap / c; cy *= cap / c; }
+    return { x: b.vx + cx, y: b.vy + cy };
+  }
+
+  // Half the screen's diagonal in world units.
+  function viewR() { return Math.hypot(CW, CH) / 2 / cam.scale; }
+
+  // Add k fish to a ball, round (x, y). Far-off prey swim away first, so the sea does not get fuller.
+  function fillBall(b, k, x, y) {
+    var r = run, i, o, gone = 0, far = viewR() * 1.2;
+    for (i = 0; i < r.npcs.length && gone < k; i++) {
+      o = r.npcs[i];
+      if (o.dead || o.pod || o.ally || o.ball || o.sp.kind !== 'prey' || distW(o, r) < far) continue;
+      o.dead = true; gone++;
+    }
+    var spread = BALL.spread * lenFor(r.size * 0.6, b.sp.shape) * Math.sqrt(k);
+    for (i = 0; i < k; i++) {
+      spawnNPC(b.sp, false);
+      o = r.npcs[r.npcs.length - 1];
+      fitRole(o, 'edible', r.size);
+      o.x = wrapX(x + rand(-spread, spread)); o.y = clamp(y + rand(-spread, spread) * 0.7, 40, bedY(o.x) - 30);
+      o.anchor = { x: o.x, y: o.y }; o.arrive = 0;
+      joinBall(o, b);
+    }
+  }
+
+  function makeBall(x, y) {
+    var r = run, n = r.info.n;
+    var bait = SPECIES.filter(function (sp) { return isBait(sp) && sp.tier <= n && sp.tier >= n - 3; });
+    // Deeper than any small schooling fish lives, the classic bait fish make the balls.
+    if (!bait.length) bait = SPECIES.filter(function (sp) { return sp.id === 'sardine' || sp.id === 'anchovy' || sp.id === 'herring'; });
+    var b = { sp: bait[Math.floor(Math.random() * bait.length)], x: x, y: y, vx: 0, vy: 0, dir: rand(0, 6), alert: 0, speed: 90,
+      n: ballTarget(n), size_: ballTarget(n), R: 0 };
+    (r.balls || (r.balls = [])).push(b);
+    fillBall(b, b.n, x, y);
+    return b;
+  }
+
+  // Every refill: at most one ball is made or topped up, always off the screen.
+  function tendBalls() {
+    var r = run, n = r.info.n, want = ballTarget(n);
+    if (!want) return;
+    var balls = r.balls || (r.balls = []), seen = viewR(), W = r.info.W;
+    var away = function () { return wrapX(r.x + (Math.random() < 0.5 ? -1 : 1) * Math.min(W * 0.45, seen * rand(1.5, 2.5))); };
+    for (var i = 0; i < balls.length; i++) {   // a ball left far behind, or eaten down to a few, breaks up
+      var b = balls[i];
+      if (b.size_ < 4 || distW(b, r) > seen * 6) {
+        r.npcs.forEach(function (o) { if (o.ball === b) o.ball = null; });
+        balls.splice(i--, 1);
+      }
+    }
+    if (balls.length < BALL.count) { var x = away(); makeBall(x, rand(200, bedY(x) - 200)); return; }
+    for (i = 0; i < balls.length; i++) {
+      if (balls[i].size_ < want && distW(balls[i], r) > seen + balls[i].R + 100) {
+        fillBall(balls[i], want - balls[i].size_, balls[i].x, balls[i].y);
+        balls[i].size_ = want;
+        return;
+      }
+    }
   }
 
   // ---------- populations: the sea adapts to your size ----------
@@ -1041,6 +1218,7 @@
   function fillPopulations(initial) {
     var r = run, n = r.info.n, counts = {}, i;
     fillCreatures();
+    if (!initial) tendBalls();
     var dense = denseOn() ? 12 : 1;   // v0.12: three times the fish of the old denser sea (4 x 3)
     // Food first: plankton from tier 1, krill from tier 2.
     r.npcs.forEach(function (o) { if (!o.dead) counts[o.sp.id] = (counts[o.sp.id] || 0) + 1; });
@@ -1058,7 +1236,7 @@
       var floor = Math.max(0.25, edibleMin()) * r.size, far = 8 * lenFor(r.size, 'round'), gone = 0, keepN = 3 * dense;
       for (i = 0; i < r.npcs.length && gone < keepN; i++) {
         var o = r.npcs[i];
-        if (o.dead || o.pod || o.ally || o.sp.kind === 'food' || o.sp.kind === 'harmless' || o.sp.bg || o.size >= floor) continue;
+        if (o.dead || o.pod || o.ally || o.ball || o.sp.kind === 'food' || o.sp.kind === 'harmless' || o.sp.bg || o.size >= floor) continue;
         if (distW(o, r) > far) { o.dead = true; gone++; }
       }
     }
@@ -1067,7 +1245,26 @@
     // v0.13: a harder setting adds predators on top of the same food, rather than swapping food for predators (Hard was
     // slower than Medium but less deadly in tools/balance.js). The sea holds as many edible fish as Medium's.
     var more = Math.max(1, (1 - D.DIFFICULTY.medium.share) / (1 - threatShare()));
-    var need = Math.round((TUNE.fishBase + TUNE.fishPerLevel * n) * dense * more) - c.fish;
+    var thin = n === 9 ? TUNE.level9Fish : 1;
+    var want = Math.round((TUNE.fishBase + TUNE.fishPerLevel * n) * dense * more * thin);
+    // A thinned level also sends the last level's surplus away (far fish only, a few each refill). Fish you can neither
+    // eat nor fear go first, making room for edible ones; then threats or edible fish, whichever are over their share.
+    if (!initial && thin < 1) {
+      var away = 8 * lenFor(r.size, 'round'), left = 3 * dense, share = threatShare();
+      var room = Math.max(0, Math.round(want * (1 - share) * 0.8) - c.edible);
+      var gone2 = function (x, kind) {
+        if (left <= 0 || x.dead || x.pod || x.ally || x.locked || x.sp.kind === 'food' || x.sp.kind === 'harmless' || x.sp.bg || distW(x, r) <= away) return;
+        var t = isThreat(x, r.size), e = isEdible(x, r.size);
+        if (kind === 'junk' ? (t || e || c.fish <= want - room) : c.fish <= want) return;
+        if (kind === 'rest' && !(t ? c.threat > (c.threat + c.edible) * share : c.edible > (c.threat + c.edible) * (1 - share))) return;
+        if (t) c.threat--;
+        if (e) c.edible--;
+        x.dead = true; left--; c.fish--;
+      };
+      r.npcs.forEach(function (x) { gone2(x, 'junk'); });
+      r.npcs.forEach(function (x) { gone2(x, 'rest'); });
+    }
+    var need = want - c.fish;
     var budget = initial ? 999 : 2 * dense;
     while (need > 0 && budget > 0) {
       var role = pickRole(c), actual = role;
@@ -1209,7 +1406,10 @@
     var speed = sp.speed * n.spd * (1 + 0.03 * (r.info.n - 1)) * (1 + Math.min(0.4, n.size / 250));   // v0.11: bigger fish are faster
     var tx = null, ty = null, s = 0, k = 2.5;
 
-    if (sp.kind === 'food') {
+    if (n.ball) {   // bait balls: move as one (see updateBalls)
+      var bw0 = ballSteer(n);
+      tx = n.x + bw0.x; ty = n.y + bw0.y; s = Math.hypot(bw0.x, bw0.y); k = n.ball.alert > 0 ? 6 : 3;
+    } else if (sp.kind === 'food') {
       // v0.11: plankton and krill scatter from any other fish that swims close (you still catch them on contact).
       // v0.13: plankton looks round every quarter second, not every frame (it is most of the sea, so this was most of the cost).
       n.lookT = (n.lookT || 0) - dt;
@@ -1376,7 +1576,7 @@
     } else {
       gain = mealGain(n);
       r.size += gain;
-      floatText(n.x, n.y, '+' + gain.toFixed(1));
+      floatText(n.x, n.y, '+' + gainText(gain));
       FishSound.play('eat');
     }
     r.eaten++;
@@ -1428,10 +1628,20 @@
   // What a meal grows you by. Plankton, krill and chum: 0.4 of their size. A fish: a quarter of its size, but at least
   // 1/mealDiv of the level's span (a level takes about nine meals at most) and, v0.13, at most 1/mealMin of it. Without
   // that cap a big fish at levels 5-10 gave two levels in one bite (measured: levels 6-9 passed in 5 s each).
+  // Every meal is then divided by expFactor^(level-1), so each level takes expFactor times the meals of the one before.
+  // A big chum chunk gives at most half of the smallest fish meal.
+  function expScale() { return Math.pow(TUNE.expFactor, run.info.n - 1); }
   function mealGain(meal) {
-    if (meal.sp.kind === 'food') return meal.size * 0.4;
-    var span = Math.max(0.5, run.info.meal);
-    return clamp(meal.size * 0.25, span / mealDiv(run.info.n), span / TUNE.mealMin);
+    var span = Math.max(0.5, run.info.meal), gain;
+    if (meal.sp.kind !== 'food') gain = clamp(meal.size * 0.25, span / mealDiv(run.info.n), span / TUNE.mealMin);
+    else gain = meal.big ? Math.min(meal.size * 0.4, span / mealDiv(run.info.n) / 2) : meal.size * 0.4;
+    return gain / expScale();
+  }
+  function gainText(g) { return g >= 0.1 || g <= 0 ? g.toFixed(1) : String(+g.toPrecision(1)); }
+  // The food rule: plankton, krill and chum up to level 4; after that only a big chum chunk.
+  function canEatFood(o) {
+    if (run.size < o.size * 1.15) return false;
+    return run.info.n <= FOOD_LAST_LEVEL || (!!o.big && o.size >= run.size * BIG_CHUM_MIN);
   }
   // Levels 1-4 have no floor: there every wild fish is under half your size, so a floor left only plankton to eat.
   function edibleMin() { return run.info.n > 10 ? 0.8 : run.info.n >= 5 ? EDIBLE_MIN : 0; }
@@ -1444,7 +1654,7 @@
     var reach = (lenFor(r.size, 'round') + lenFor(n.size, sp.shape)) * 0.36;
     if (d > reach) return;
     if (sp.kind === 'food') {   // plankton and chum bits go in one go; they also start the bite timer
-      if (r.info.n <= FOOD_LAST_LEVEL && r.size >= n.size * 1.15) { r.biteT = Math.max(r.biteT, BITE_S); eatNPC(n); }
+      if (canEatFood(n)) { r.biteT = Math.max(r.biteT, BITE_S); eatNPC(n); }
       return;
     }
     // v0.11: a jellyfish stings you on contact, every 1.5 s, and cannot be eaten. Hidden under an anemone, you are safe.
@@ -1458,7 +1668,7 @@
     // Hidden under an anemone, the fish cannot bite you; you can still bite it.
     // v0.13: a fish under half your size (TUNE.nibbleMin) does not bite you, so fish too small for you to bite cannot
     // wear you down unseen (measured: packs of tuna a third your size took most lives at levels 9-10).
-    if (canBite(sp) && !r.hidden && n.biteT <= 0 && n.size >= r.size * TUNE.nibbleMin) {
+    if (canBite(sp) && !n.ball && !r.hidden && n.biteT <= 0 && n.size >= r.size * TUNE.nibbleMin) {
       n.biteT = STRIKE_S;
       hurt(n, atkOf(n.size));
       if (mode !== 'play' || run !== r) return;   // you may have lost a life (the fish is then reset)
@@ -1466,11 +1676,12 @@
     if (r.biteT <= 0 && n.size >= r.size * edibleMin()) {   // v0.12: you do not bite fish under half your size
       r.biteT = BITE_S;
       r.lastBit = n;   // v0.11: the target your allies join when you use Attack
+      if (ballDodge(n)) { floatText(n.x, n.y, 'Missed!'); return; }   // lost in the bait ball
       n.hp -= Math.max(1, Math.round(atkOf(r.size) * TUNE.playerBite * (r.form.atk || 1)));   // v0.12: your form's bite; v0.13 x playerBite
       styleLvl().bite++;
       burst(n.x, n.y, '#d9473a', 5);
       schoolDefend(n, null);
-      if (n.hp <= 0) eatNPC(n);
+      if (n.hp <= 0) { if (n.ball) { n.ball.spook = BALL.spook; r.ballEaten = (r.ballEaten || 0) + 1; } eatNPC(n); }
     }
   }
 
@@ -1536,6 +1747,7 @@
     r.chumN = 0;
     for (i = 0; i < r.npcs.length; i++) if (r.npcs[i].sp === CHUM && !r.npcs[i].dead) r.chumN++;
     buildGrid();   // v0.12: for the searches in updateNPC
+    updateBalls(dt);
     for (i = 0; i < r.npcs.length; i++) {
       if (!r.npcs[i].dead) updateNPC(r.npcs[i], dt);
     }
@@ -1558,6 +1770,8 @@
         if (eater.pod && meal.pod) return;
         if (meal.pod && r.calmT > 0) return;
         if (meal.sp.kind === 'harmless') return;
+        if (eater.pod && !podMayBite(meal)) return;   // yours eat only what you could (they look on for another meal)
+        if (eater.ball && meal.sp.kind !== 'food') return;   // ball fish do not pick fights
         var md = distW(eater, meal);
         if (md < (lenFor(eater.size, eater.sp.shape) + lenFor(meal.size, meal.sp.shape)) * 0.36) {
           done = true;
@@ -1568,6 +1782,8 @@
             return;
           }
           eater.biteT = STRIKE_S;
+          if (meal.pod) eater.foeT = r.t;
+          if (ballDodge(meal)) return;
           meal.hp -= atkOf(eater.size);
           burst(meal.x, meal.y, '#d9473a', 4);
           schoolDefend(meal, eater);
@@ -1576,7 +1792,7 @@
             if (!meal.pod) r.npcEaten++;
             burst(meal.x, meal.y, meal.sp.col || '#ffffff', 4);
             dropChum(meal);
-            if (eater.ally) allyCredit(meal);
+            if (eater.ally && podEdible(meal)) allyCredit(meal);
           }
         }
       });
@@ -1890,9 +2106,14 @@
     drawRays(run.info.zone, t);
     drawSurface();
     drawSeabed(run.info.zone, t);
+    // Background items: shipwrecks behind the plants, divers behind the fish (js/scenery.js).
+    var deco = bgOn() ? { look: LOOK, t: run.t, scale: cam.scale, camX: cam.x, camY: cam.y, halfW: CW / 2 / cam.scale, halfH: CH / 2 / cam.scale,
+      viewX: viewX, bedY: bedY, surfY: surfY, darkness: darkness, hexMix: hexMix } : null;
+    if (deco) FishScenery.drawWrecks(ctx, run.scenery, deco); else run.scenery.drawn = { wrecks: 0, divers: 0 };
     drawFlora(t);
     (run.anemones || []).forEach(function (a) { drawAnemone(viewX(a.x), a.y, t); });
     drawBirds();
+    if (deco) FishScenery.drawDivers(ctx, run.scenery, deco);
 
     var list = run.npcs.slice();
     var playerVisible = !(run.inv > 0 && Math.floor(t * 10) % 2 === 0);
@@ -1918,11 +2139,11 @@
         ctx.save(); ctx.strokeStyle = '#5fd0c0'; ctx.lineWidth = 2 / cam.scale; ctx.setLineDash([6 / cam.scale, 5 / cam.scale]);
         ctx.beginPath(); ctx.arc(e.x, e.y, len * 0.6, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
       }
-      if (e.isPlayer || e.sp.kind === 'food' || e.sp.kind === 'harmless') return;
+      if (e.isPlayer || (e.sp.kind === 'food' && !e.big) || e.sp.kind === 'harmless') return;
       // Readable at a glance: coral = can hurt you, mint = you can eat it.
       // v0.13: kept as screen points and drawn after the ink toning, so they keep their colours in every look.
       var danger = canHurt(e.sp) && e.size >= run.size * 1.1;
-      var edible = !danger && run.size >= e.size * 1.15 && e.size >= run.size * edibleMin();
+      var edible = e.big ? canEatFood(e) : !danger && run.size >= e.size * 1.15 && e.size >= run.size * edibleMin();
       if (!danger && !edible) return;
       marks.push({ x: CW / 2 + (e.x - cam.x) * cam.scale, y: CH / 2 + (e.y - len * 0.65 - 22 / cam.scale - cam.y) * cam.scale, c: danger ? '#ff7a6b' : '#7fd8a8' });
     });
@@ -2078,7 +2299,7 @@
     $('size-fill').style.width = (pct * 100).toFixed(1) + '%';
     $('size-text').textContent = r.info.n >= 20
       ? 'Score ' + scoreOf(r) + ' · Size ' + r.size.toFixed(1)
-      : 'Size ' + r.size.toFixed(1) + ' / ' + Math.round(r.goal);
+      : 'Size ' + r.size.toFixed(expScale() >= 8 ? 2 : 1) + ' / ' + Math.round(r.goal);
     $('ally-cost').textContent = allyCost();
     $('attack-text').textContent = (r.cmdCd || 0) > 0 ? 'Ready in ' + Math.ceil(r.cmdCd) + 's' : 'Attack';
     $('hud-lives').textContent = '❤️'.repeat(r.lives) || '—';
@@ -2156,6 +2377,7 @@
     run.birds = makeBirds(run.info);
     run.flora = makeFlora(run.info);
     run.reef = makeReef(run.info);
+    run.scenery = FishScenery.make(run.info, bedY);
     cam.x = run.x;
     cam.y = run.y;
     mode = 'play';
@@ -2577,12 +2799,12 @@
         var dx = dxW(o.x, r.x), dy = o.y - r.y;
         if (dx * dx + dy * dy > rad * rad) return;
         var sp = o.sp, food = sp.kind === 'food';
-        var edible = food ? r.info.n <= FOOD_LAST_LEVEL && P >= o.size * 1.15
+        var edible = food ? canEatFood(o)
           : sp.kind !== 'harmless' && !sp.sting && sp.id !== own && o.size >= P * edibleMin() && o.size <= P * 0.87;
         // What can bite you: any fish that can bite does (fights, v0.10); a threat can also hunt or lock on.
         var danger = (canBite(sp) && sp.id !== own && atkOf(o.size) >= 2 && o.size > P * 0.9) || isThreat(o, P) || o.locked;
         if (!o.uid) o.uid = ++uidSeq;   // a stable name, so the bot can stay on one target
-        out.push({ id: o.uid, dx: dx, dy: dy, size: o.size, edible: edible, food: food, gain: edible && !sp.spiky ? mealGain(o) : 0, hp: o.hp, danger: danger, sting: !!sp.sting, locked: !!o.locked,
+        out.push({ id: o.uid, dx: dx, dy: dy, size: o.size, edible: edible, food: food, chum: sp === CHUM, gain: edible && !sp.spiky ? mealGain(o) : 0, hp: o.hp, danger: danger, sting: !!sp.sting, locked: !!o.locked,
           spiky: !!sp.spiky, len: lenFor(o.size, sp.shape) });
       });
       return { t: r.t, level: r.info.n, size: P, y: r.y, bed: bedY(r.x), goal: r.goal, hp: r.hp, maxHp: r.maxHp, stamina: r.stamina, lives: r.lives,
@@ -2613,6 +2835,51 @@
       run.npcs.push(f);
       testFish = f;
     },
+    // Test hooks. A still test fish of a chosen size at dx from you (and dy), optionally a chunk of chum or an ally of yours.
+    debugPlace: function (o) {
+      if (!run || mode !== 'play') return null;
+      var x = wrapX(run.x + (o.dx || 0)), y = run.y + (o.dy || 0);
+      if (o.ally) {
+        spawnPod(true);
+        var a = run.npcs[run.npcs.length - 1];
+        a.x = x; a.y = y; a.uid = ++uidSeq;
+        return a.uid;
+      }
+      var sp = o.food ? CHUM : { id: o.own ? playerDesc().id : 'test', name: 'Test fish', tier: run.info.n, kind: 'prey', temper: 'docile', shape: 'round', size: o.size, speed: 0, col: '#8a8a8a' };
+      var f = { sp: sp, x: x, y: y, vx: 0, vy: 0, size: o.size, big: o.big, spd: 0, facing: 1, t: 0, anchor: { x: x, y: y }, tgt: null, tT: 0,
+        cool: 0, lunge: 0, lx: 0, ly: 0, locked: false, lockT: 0, dead: false, hp: o.food ? 1 : maxHpOf(o.size), maxHp: o.food ? 1 : maxHpOf(o.size), biteT: o.biteT || 0, arrive: 0, uid: ++uidSeq };
+      run.npcs.push(f);
+      return f.uid;
+    },
+    // Runs one rule alone with the rest of the sea taken out: 'meal' (what you would get), 'contact' (your own eating), or
+    // 'refill' (the spawner
+    // alone), or 'step' (updates with only the listed fish in the sea, so allies hunt and fight without chance meetings).
+    debugTrial: function (o) {
+      if (!run || mode !== 'play') return null;
+      var r = run, byId = function (id) { return r.npcs.filter(function (n) { return n.uid === id; })[0]; };
+      if (o.what === 'meal') return mealGain(byId(o.id));
+      var size = r.size, i;
+      if (o.what === 'contact') {
+        r.biteT = 0;
+        var f = byId(o.id), hp = f.hp;
+        checkContact(f);
+        var out = { ate: f.dead, bit: f.hp < hp, gain: r.size - size };
+        if (!o.keep) f.dead = true;
+        return out;
+      }
+      if (o.what === 'refill') {   // the spawner alone, as if many refills had passed
+        for (i = 0; i < o.times; i++) fillPopulations(false);
+        return census();
+      }
+      var keep = o.ids.map(byId);
+      r.npcs = keep.slice();
+      r.spawnT = 1e9; r.inv = 1e9; r.calmT = 0; r.cmd = null;
+      for (i = 0; i < o.steps; i++) {
+        keep.forEach(function (n) { if (o.hold && !n.pod) { n.vx = n.vy = 0; } });
+        update(1 / 30);
+      }
+      return { gain: r.size - size, fish: keep.map(function (n) { return { dead: !!n.dead, hurt: n.hp < n.maxHp }; }) };
+    },
     // Test hooks. debugSetSize skips the calm, so a check can set any size; debugGrow goes through the calm rules.
     debugSetSize: function (s) { if (run && mode === 'play') { run.size = s; while (run && mode === 'play' && run.info.n < 20 && run.size >= run.goal) { run.calmT = 0; checkGrowth(); } } },
     debugGrow: function (s) { if (run && mode === 'play') { run.size = s; checkGrowth(); } },
@@ -2624,7 +2891,7 @@
       r.npcs.forEach(function (o) {
         if (o.dead || o.pod || o.arrive > 0) return;
         var sp = o.sp, ok;
-        if (sp.kind === 'food') ok = r.info.n <= FOOD_LAST_LEVEL && r.size >= o.size * 1.15;
+        if (sp.kind === 'food') ok = canEatFood(o);
         else ok = sp.kind !== 'harmless' && !sp.sting && sp.id !== own && o.size >= r.size * edibleMin() && o.size <= r.size * 0.87;
         if (!ok) return;
         var d = distW(o, r);
@@ -2648,6 +2915,18 @@
       }
       return { checked: n, mismatches: bad, fish: run.npcs.length };
     },
+    // Test hooks (bait balls): put a new ball dx to your side; each ball with its members' sizes, spread and heading.
+    debugSpawnBall: function (dx) { if (run && mode === 'play' && ballTarget(run.info.n)) { run.balls = []; run.npcs.forEach(function (o) { o.ball = null; }); makeBall(wrapX(run.x + dx), run.y); } },
+    debugBalls: function () {
+      if (!run) return null;
+      return { target: ballTarget(run.info.n), caught: run.ballEaten || 0, floor: edibleMin(), size: run.size, balls: (run.balls || []).map(function (b) {
+        var m = run.npcs.filter(function (o) { return o.ball === b && !o.dead; }), sum = 0, len = 0, hx = 0, hy = 0;
+        m.forEach(function (o) { sum += distW(o, b); len += lenFor(o.size, o.sp.shape); var v = Math.hypot(o.vx, o.vy) || 1; hx += o.vx / v; hy += o.vy / v; });
+        return { species: b.sp.id, n: m.length, alert: b.alert > 0, miss: ballMiss(b), dist: Math.round(distW(b, run)), x: b.x, y: b.y,
+          spread: m.length ? sum / len : 0, aligned: m.length ? Math.hypot(hx, hy) / m.length : 0,
+          minSize: Math.min.apply(null, m.map(function (o) { return o.size; })), maxSize: Math.max.apply(null, m.map(function (o) { return o.size; })) };
+      }) };
+    },
     debugTide: function () { if (run && mode === 'play') { run.tideNext = run.t; run.calmT = 0; } },
     // Test hook: each form of level n and its chance for a play style (a = biting, s = swimming, h = allies).
     debugFormOdds: function (n, a, s, h) {
@@ -2655,6 +2934,8 @@
       pool.forEach(function (sp, i) { out[sp.id] = { share: +(ws[i] / total).toFixed(3), build: sp.build || 'all-round', atk: sp.atk || 1, spd: sp.spd || 1, hp: sp.hp || 1 }; });
       return out;
     },
+    // Read-only: where the divers and shipwrecks are, and how many were drawn in the last frame.
+    debugScenery: function () { return run && run.scenery ? JSON.parse(JSON.stringify(run.scenery)) : null; },
     loopErrors: function () { return errorLog.slice(); },
     bedAt: function (x) { return run ? bedY(x) : null; },
     surfAt: function (x) { return run ? surfY(x) : null; },

@@ -504,7 +504,7 @@
     VERSION_DATE: '2026-11-07',
     // Build stamp: changes on every merge, with the ?b= on the script and style links in index.html. It shows on the title
     // screen and in Settings, so a device running an old cached copy can be told apart from the current build.
-    BUILD: '2026-11-21.2',
+    BUILD: '2026-12-31.1',
     TIME_LIMIT: 900,                    // hard stop at 15 minutes
     LIVES: 3,
     TENSION: { start: 150, full: 300 }, // harder from 2:30, full by 5:00 (raises the predator share by up to 50%)
@@ -535,6 +535,9 @@
     nibbleMin: 0.5,        // v0.13: a fish under this share of your size does not bite you (it is too small to take you on)
     fishBase: 22,          // wild fish in the sea: (fishBase + fishPerLevel x level) x 12 on the denser sea
     fishPerLevel: 3,
+    level9Fish: 0.6,       // level 9 holds this share of that count, for more open water (it was too crowded)
+    expFactor: 2,          // each level takes this many times the meals of the one before: every meal (fish, food, chum and
+                           // ally shares) grows you by 1/expFactor^(level-1). The size goals stay. 1 = the old pacing
     threatCap: 0.7,        // the predator share never passes this
     tensionBoost: 0.5,     // from 2:30 to 5:00 the predator share rises by up to this fraction
     lockRate: 0.4,         // chance a second that a hunter in range locks on (plus lockTension x tension)
