@@ -7,6 +7,7 @@
 //   node tools/playtest.js looks      every fish has a look and draws without an error
 //   node tools/playtest.js look       Settings → Look: four looks, saved, the dark look's short radar
 //   node tools/playtest.js seafull    every level has food and predators; small fish do not bite you
+//   node tools/playtest.js diet       allies eat only what you could, big chum, meals per level, level 9 open water
 //   node tools/playtest.js smoke [s]  play for s seconds (default 20) and report page errors
 //
 // Needs Playwright. In this environment it is preinstalled; the script looks in the global
@@ -900,6 +901,110 @@ async function lookChoice(browser, url) {
   await p.close();
 }
 
+// Your school and allies eat only what you could; big chum from level 5; a level takes twice the meals of the last;
+// level 9 has more open water.
+async function diet(browser, url) {
+  const ctx = await startRun(browser, url, 0, 1024, 768);
+  const p = ctx.page;
+  // Each trial takes the sea out and puts in only the fish it is about, so chance meetings cannot decide it.
+  const trial = function (size, setup) {
+    return p.evaluate(function (a) {
+      const G = window.FishGame;
+      G.debugSim(true); G.debugNewRun('medium');
+      if (a.size) G.debugSetSize(a.size);
+      const P = G.state().size;
+      const ally = a.setup.ally === false ? null : G.debugPlace({ ally: true, dx: 150 });
+      // The meal sits on the ally, away from you, so only the ally can reach it.
+      const f = Object.assign({ dx: 150 }, a.setup.meal);
+      f.size = f.share * P;
+      const id = G.debugPlace(f);
+      if (a.setup.contact) return G.debugTrial({ what: 'contact', id: id });
+      const out = G.debugTrial({ what: 'step', ids: [ally, id], steps: a.setup.steps || 3, hold: true });
+      return { ate: out.fish[1].dead, hurt: out.fish[1].hurt, gain: out.gain };
+    }, { size: size, setup: setup });
+  };
+  const L5 = GAME_DATA.GOALS[3] + 0.5, L2 = GAME_DATA.GOALS[0] + 0.5;
+  const small = await trial(L5, { meal: { share: 0.1, biteT: 99 } });
+  check('an ally does not eat a fish under your eating floor', !small.ate && !small.hurt && small.gain === 0, JSON.stringify(small));
+  const own = await trial(L5, { meal: { share: 0.6, own: true, biteT: 99 } });
+  check('an ally does not eat your own species', !own.ate && !own.hurt && own.gain === 0, JSON.stringify(own));
+  const fair = await trial(L5, { meal: { share: 0.55, biteT: 99 }, steps: 240 });
+  check('an ally still eats a fish you could eat, and it feeds you', fair.ate && fair.gain > 0, JSON.stringify(fair));
+  const defend = await trial(L5, { meal: { share: 0.1 }, steps: 90 });
+  check('an ally bites back at a small fish that bites it, and it feeds you nothing', (defend.ate || defend.hurt) && defend.gain === 0, JSON.stringify(defend));
+  const plankton = await trial(L5, { meal: { share: 0.01, food: true } });
+  check('from level 5 an ally leaves small chum alone', !plankton.ate && plankton.gain === 0, JSON.stringify(plankton));
+  const chunk = await trial(L5, { meal: { share: 0.2, food: true, big: true } });
+  check('from level 5 an ally eats big chum', chunk.ate && chunk.gain > 0, JSON.stringify(chunk));
+  const early = await trial(L2, { meal: { share: 0.05, food: true } });
+  check('up to level 4 an ally still eats chum', early.ate && early.gain > 0, JSON.stringify(early));
+  const mySmall = await trial(L5, { ally: false, contact: true, meal: { dx: 0, share: 0.01, food: true } });
+  const myBig = await trial(L5, { ally: false, contact: true, meal: { dx: 0, share: 0.2, food: true, big: true } });
+  check('from level 5 you eat big chum but not small chum', !mySmall.ate && myBig.ate && myBig.gain > 0, 'small ' + JSON.stringify(mySmall) + ' big ' + JSON.stringify(myBig));
+
+  // A fish of size 0.9 x yours, killed at level 5, leaves chunks drawn longer than ordinary chum.
+  const drop = await p.evaluate(function (size) {
+    const G = window.FishGame;
+    G.debugNewRun('medium'); G.debugSetSize(size);
+    const id = G.debugPlace({ dx: 0, size: size * 0.9, biteT: 99 });
+    // Bite it until it is gone: your own bite drops the chum.
+    for (let i = 0; i < 200; i++) if (G.debugTrial({ what: 'contact', id: id, keep: true }).ate) break;
+    const sizes = G.debugSense(2000).things.filter(function (t) { return t.chum; }).map(function (t) { return { size: t.size, len: t.len, edible: t.edible }; });
+    return { sizes: sizes, P: G.state().size };
+  }, L5);
+  check('a big fish leaves bigger, edible chum at level 5', drop.sizes.length > 0 && drop.sizes.every(function (c) { return c.edible && c.len > 3 * (10 + 0.6 * 10); }),
+    drop.sizes.map(function (c) { return c.size.toFixed(1) + ' (' + Math.round(c.len) + ' long)'; }).join(', ') + ' for size ' + drop.P.toFixed(1));
+
+  // Meals: the same fish gives half as much on each level up (expFactor), food too.
+  const gains = await p.evaluate(function (goals) {
+    const G = window.FishGame, out = [];
+    G.debugNewRun('medium');
+    [1, 2, 3, 6].forEach(function (n) {
+      if (n > 1) G.debugSetSize(goals[n - 2] + 0.001);
+      const fish = G.debugPlace({ dx: 500, size: 1 }), food = G.debugPlace({ dx: 500, size: 0.5, food: true });
+      out.push({ n: n, level: G.state().level, fish: G.debugTrial({ what: 'meal', id: fish }), food: G.debugTrial({ what: 'meal', id: food }) });
+    });
+    return out;
+  }, GAME_DATA.GOALS);
+  const want = gains.map(function (g) {
+    const info = GAME_DATA.levelInfo(g.n), t = GAME_DATA.TUNING;
+    return Math.min(Math.max(0.25, info.meal / t.mealDiv), info.meal / t.mealMin) / Math.pow(t.expFactor, g.n - 1);
+  });
+  check('each level halves what a meal gives (expFactor ' + GAME_DATA.TUNING.expFactor + ')',
+    GAME_DATA.TUNING.expFactor === 2 && gains.every(function (g, i) { return g.level === g.n && Math.abs(g.fish - want[i]) < 1e-9 && Math.abs(g.food - 0.2 / Math.pow(2, g.n - 1)) < 1e-9; }),
+    gains.map(function (g) { return 'L' + g.level + ' fish ' + g.fish.toPrecision(3) + ' food ' + g.food.toPrecision(3); }).join('; '));
+  const old = gameData({ expFactor: 1 });
+  check('expFactor can be tuned back to 1', old.TUNING.expFactor === 1, '');
+  check('no page errors (diet)', ctx.errors.length === 0, ctx.errors.join(' | '));
+  await p.close();
+
+  // Level 9: arriving with level 8's sea, the surplus swims away; enough fish stay to level on.
+  const nctx = await startRun(browser, url, 0, 1024, 768);
+  const n9 = await nctx.page.evaluate(function (goals) {
+    const G = window.FishGame, t = [];
+    G.debugSim(true); G.debugNewRun('medium');
+    // Refills with you swimming a third of the sea between batches, as fish only come and go away from you.
+    const swim = function () {
+      let c;
+      for (let i = 0; i < 9; i++) {
+        const s = G.state();
+        G.debugMove(s.px + s.W / 3, s.H / 2);
+        c = G.debugTrial({ what: 'refill', times: 10 });
+      }
+      return c;
+    };
+    G.debugSetSize(goals[6] + 0.001);
+    const eight = swim();
+    G.debugSetSize(goals[7] + 0.001);
+    const nine = swim();
+    return { level: G.state().level, eight: eight, nine: nine };
+  }, GAME_DATA.GOALS);
+  check('level 9 has fewer fish than level 8, with plenty to eat', n9.level === 9 && n9.nine.fish < 0.75 * n9.eight.fish && n9.nine.edible >= 100,
+    'level 8 fish ' + n9.eight.fish + ' (edible ' + n9.eight.edible + '), level 9 fish ' + n9.nine.fish + ' (edible ' + n9.nine.edible + ', threats ' + n9.nine.threat + ')');
+  check('no page errors (level 9)', nctx.errors.length === 0, nctx.errors.join(' | '));
+  await nctx.page.close();
+}
+
 async function smoke(browser, url, seconds) {
   const ctx = await startRun(browser, url, 12, 1024, 768, 'joystick');
   for (let i = 0; i < 3; i++) { await ctx.page.click('#ally'); await ctx.page.waitForTimeout(100); }
@@ -944,8 +1049,9 @@ async function smoke(browser, url, seconds) {
     if (which === 'all' || which === 'looks') await looks(browser, url);
     if (which === 'all' || which === 'look') await lookChoice(browser, url);
     if (which === 'all' || which === 'seafull') await seaFull(browser, url);
+    if (which === 'all' || which === 'diet') await diet(browser, url);
     if (which === 'all' || which === 'smoke') await smoke(browser, url, which === 'smoke' ? secs : 10);
-    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
+    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'diet', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
   } catch (e) {
     check('harness error', false, e.message.split('\n')[0]);
   } finally {

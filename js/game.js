@@ -612,13 +612,19 @@
   var CHUM = { id: 'chum', name: 'Chum', kind: 'food', temper: 'docile', shape: 'plankton', size: 0.6, speed: 20, col: '#ffb4a2' };
 
   // A fish of size 4 or more leaves chum behind when it dies. Chum draws small fish in to feed and school.
+  // From level 5 a big fish (relative to you) leaves two big chunks instead: they are drawn larger and you can still eat
+  // them. A chunk is BIG_CHUM_SHARE of the dead fish's size (at most BIG_CHUM_MAX of yours), and counts as big while it
+  // is at least BIG_CHUM_MIN of your size, so it comes from a fish of at least three quarters your size.
+  var BIG_CHUM_SHARE = 0.2, BIG_CHUM_MIN = 0.15, BIG_CHUM_MAX = 0.4;
   function dropChum(n) {
     if (n.sp.kind === 'food' || n.size < 4) return;
     if ((run.chumN || 0) >= CHUM_CAP) return;   // v0.13: the sea holds at most CHUM_CAP bits (it reached thousands later on)
-    var count = Math.min(12, Math.max(1, Math.round(n.size / 4)));   // bits: about a quarter of its size, in pieces
+    var bit = Math.min(n.size * BIG_CHUM_SHARE, run.size * BIG_CHUM_MAX);
+    var big = run.info.n > FOOD_LAST_LEVEL && bit >= run.size * BIG_CHUM_MIN;
+    var count = big ? 2 : Math.min(12, Math.max(1, Math.round(n.size / 4)));   // bits: about a quarter of its size, in pieces
     for (var i = 0; i < count; i++) {
       run.npcs.push({
-        sp: CHUM, x: n.x + rand(-40, 40), y: n.y + rand(-40, 40), vx: 0, vy: 0, size: CHUM.size,
+        sp: CHUM, x: n.x + rand(-40, 40), y: n.y + rand(-40, 40), vx: 0, vy: 0, size: big ? bit : CHUM.size, big: big,
         spd: 1, facing: 1, t: rand(0, 6), anchor: { x: n.x, y: n.y }, tgt: null, tT: 0, cool: 0,
         lunge: 0, lx: 0, ly: 0, locked: false, lockT: 0, dead: false, hp: 1, maxHp: 1, biteT: 0, life: 25
       });
@@ -748,11 +754,11 @@
     if (!run || mode !== 'play' || paused) return;
     if (followers().length === 0) { floatText(run.x, run.y, 'No allies'); return; }
     if ((run.cmdCd || 0) > 0) { floatText(run.x, run.y, 'Ready in ' + Math.ceil(run.cmdCd) + 's'); return; }
-    var tgt = run.lastBit && !run.lastBit.dead && !run.lastBit.pod && distW(run.lastBit, run) < 400 ? run.lastBit : null;
+    var tgt = run.lastBit && !run.lastBit.dead && !run.lastBit.pod && distW(run.lastBit, run) < 400 && podMayBite(run.lastBit) ? run.lastBit : null;
     if (!tgt) {
       var best = 300;
       run.npcs.forEach(function (o) {
-        if (o.ally || o.pod || o.dead || o.sp.kind === 'food' || o.sp.kind === 'harmless') return;
+        if (o.ally || o.pod || o.dead || o.sp.kind === 'food' || o.sp.kind === 'harmless' || !podMayBite(o)) return;
         var d = distW(o, run);
         if (d < best) { best = d; tgt = o; }
       });
@@ -764,6 +770,16 @@
     FishSound.play('eat');
   }
 
+  // Your school, allies and friends eat only what you could: the same food rule and eating floor, never your own
+  // species or a stinger. They may still bite back at a fish that has bitten one of them in the last DEFEND_S seconds
+  // (a kill made that way feeds you nothing).
+  var DEFEND_S = 4;
+  function podEdible(o) {
+    if (o.sp.kind === 'food') return canEatFood(o);
+    return o.sp.kind !== 'harmless' && !o.sp.sting && o.sp.id !== playerDesc().id && o.size >= run.size * edibleMin();
+  }
+  function podMayBite(o) { return podEdible(o) || (o.sp.kind !== 'food' && o.foeT !== undefined && run.t - o.foeT < DEFEND_S); }
+
   // An ally's meal feeds you: half of what you would get from the same meal (v0.10).
   // Growth is checked after the NPC update, not here, so a level change cannot happen mid-loop.
   var ALLY_SHARE = 0.5;
@@ -771,7 +787,7 @@
     var r = run, gain = mealGain(meal) * ALLY_SHARE;
     r.size += gain;
     r.growPending = true;
-    floatText(meal.x, meal.y, '+' + gain.toFixed(1));
+    floatText(meal.x, meal.y, '+' + gainText(gain));
   }
 
   // v0.13: advance a fish's tail-beat phase (drawn by FishArt): faster when it swims hard, slower when it is big.
@@ -807,10 +823,10 @@
     // v0.10: values decide. Run from a fish that out-fights this one (attack x health); go for one it can beat.
     // The bites come from the fight loop in update(), so this only steers.
     var big = findNear(n, 260, function (o) { return !o.pod && canBite(o.sp) && fightPower(o) > fightPower(n); });
-    var prey = big || away ? null : findNear(n, 220, function (o) { return !o.pod && o.sp.kind !== 'food' && o.sp.kind !== 'harmless' && fightPower(o) <= fightPower(n) && (!n.ally || nearYou(o)); });
+    var prey = big || away ? null : findNear(n, 220, function (o) { return !o.pod && o.sp.kind !== 'food' && o.sp.kind !== 'harmless' && fightPower(o) <= fightPower(n) && podMayBite(o) && (!n.ally || nearYou(o)); });
     var cmd = n.ally && r.cmd && !r.cmd.target.dead ? r.cmd.target : null;   // v0.11: Attack overrides running and foraging
     if (cmd) { big = null; prey = cmd; }
-    var food = big || prey || away || !n.ally ? null : findFeed(n, nearYou);
+    var food = big || prey || away || !n.ally ? null : findFeed(n, function (o) { return nearYou(o) && podEdible(o); });
     var tx, ty, s;
     if (big) {
       var bdx = dxW(n.x, big.x), bdy = n.y - big.y, bd = Math.hypot(bdx, bdy) || 1;
@@ -850,6 +866,7 @@
       if (distW(o, victim) > 220 || distXY(o.x, o.y, ax, ay) > 260) continue;
       if (isPlayer && o.size < r.size * TUNE.nibbleMin) continue;   // v0.13: too small to take you on
       o.biteT = STRIKE_S;
+      if (attacker && attacker.pod) o.foeT = r.t;   // it bit one of yours, so yours may bite it
       var dmg = atkOf(o.size);
       if (isPlayer) { hurt(o, dmg); continue; }
       attacker.hp -= dmg;
@@ -1067,7 +1084,26 @@
     // v0.13: a harder setting adds predators on top of the same food, rather than swapping food for predators (Hard was
     // slower than Medium but less deadly in tools/balance.js). The sea holds as many edible fish as Medium's.
     var more = Math.max(1, (1 - D.DIFFICULTY.medium.share) / (1 - threatShare()));
-    var need = Math.round((TUNE.fishBase + TUNE.fishPerLevel * n) * dense * more) - c.fish;
+    var thin = n === 9 ? TUNE.level9Fish : 1;
+    var want = Math.round((TUNE.fishBase + TUNE.fishPerLevel * n) * dense * more * thin);
+    // A thinned level also sends the last level's surplus away (far fish only, a few each refill). Fish you can neither
+    // eat nor fear go first, making room for edible ones; then threats or edible fish, whichever are over their share.
+    if (!initial && thin < 1) {
+      var away = 8 * lenFor(r.size, 'round'), left = 3 * dense, share = threatShare();
+      var room = Math.max(0, Math.round(want * (1 - share) * 0.8) - c.edible);
+      var gone2 = function (x, kind) {
+        if (left <= 0 || x.dead || x.pod || x.ally || x.locked || x.sp.kind === 'food' || x.sp.kind === 'harmless' || x.sp.bg || distW(x, r) <= away) return;
+        var t = isThreat(x, r.size), e = isEdible(x, r.size);
+        if (kind === 'junk' ? (t || e || c.fish <= want - room) : c.fish <= want) return;
+        if (kind === 'rest' && !(t ? c.threat > (c.threat + c.edible) * share : c.edible > (c.threat + c.edible) * (1 - share))) return;
+        if (t) c.threat--;
+        if (e) c.edible--;
+        x.dead = true; left--; c.fish--;
+      };
+      r.npcs.forEach(function (x) { gone2(x, 'junk'); });
+      r.npcs.forEach(function (x) { gone2(x, 'rest'); });
+    }
+    var need = want - c.fish;
     var budget = initial ? 999 : 2 * dense;
     while (need > 0 && budget > 0) {
       var role = pickRole(c), actual = role;
@@ -1376,7 +1412,7 @@
     } else {
       gain = mealGain(n);
       r.size += gain;
-      floatText(n.x, n.y, '+' + gain.toFixed(1));
+      floatText(n.x, n.y, '+' + gainText(gain));
       FishSound.play('eat');
     }
     r.eaten++;
@@ -1428,10 +1464,20 @@
   // What a meal grows you by. Plankton, krill and chum: 0.4 of their size. A fish: a quarter of its size, but at least
   // 1/mealDiv of the level's span (a level takes about nine meals at most) and, v0.13, at most 1/mealMin of it. Without
   // that cap a big fish at levels 5-10 gave two levels in one bite (measured: levels 6-9 passed in 5 s each).
+  // Every meal is then divided by expFactor^(level-1), so each level takes expFactor times the meals of the one before.
+  // A big chum chunk gives at most half of the smallest fish meal.
+  function expScale() { return Math.pow(TUNE.expFactor, run.info.n - 1); }
   function mealGain(meal) {
-    if (meal.sp.kind === 'food') return meal.size * 0.4;
-    var span = Math.max(0.5, run.info.meal);
-    return clamp(meal.size * 0.25, span / mealDiv(run.info.n), span / TUNE.mealMin);
+    var span = Math.max(0.5, run.info.meal), gain;
+    if (meal.sp.kind !== 'food') gain = clamp(meal.size * 0.25, span / mealDiv(run.info.n), span / TUNE.mealMin);
+    else gain = meal.big ? Math.min(meal.size * 0.4, span / mealDiv(run.info.n) / 2) : meal.size * 0.4;
+    return gain / expScale();
+  }
+  function gainText(g) { return g >= 0.1 || g <= 0 ? g.toFixed(1) : String(+g.toPrecision(1)); }
+  // The food rule: plankton, krill and chum up to level 4; after that only a big chum chunk.
+  function canEatFood(o) {
+    if (run.size < o.size * 1.15) return false;
+    return run.info.n <= FOOD_LAST_LEVEL || (!!o.big && o.size >= run.size * BIG_CHUM_MIN);
   }
   // Levels 1-4 have no floor: there every wild fish is under half your size, so a floor left only plankton to eat.
   function edibleMin() { return run.info.n > 10 ? 0.8 : run.info.n >= 5 ? EDIBLE_MIN : 0; }
@@ -1444,7 +1490,7 @@
     var reach = (lenFor(r.size, 'round') + lenFor(n.size, sp.shape)) * 0.36;
     if (d > reach) return;
     if (sp.kind === 'food') {   // plankton and chum bits go in one go; they also start the bite timer
-      if (r.info.n <= FOOD_LAST_LEVEL && r.size >= n.size * 1.15) { r.biteT = Math.max(r.biteT, BITE_S); eatNPC(n); }
+      if (canEatFood(n)) { r.biteT = Math.max(r.biteT, BITE_S); eatNPC(n); }
       return;
     }
     // v0.11: a jellyfish stings you on contact, every 1.5 s, and cannot be eaten. Hidden under an anemone, you are safe.
@@ -1558,6 +1604,7 @@
         if (eater.pod && meal.pod) return;
         if (meal.pod && r.calmT > 0) return;
         if (meal.sp.kind === 'harmless') return;
+        if (eater.pod && !podMayBite(meal)) return;   // yours eat only what you could (they look on for another meal)
         var md = distW(eater, meal);
         if (md < (lenFor(eater.size, eater.sp.shape) + lenFor(meal.size, meal.sp.shape)) * 0.36) {
           done = true;
@@ -1568,6 +1615,7 @@
             return;
           }
           eater.biteT = STRIKE_S;
+          if (meal.pod) eater.foeT = r.t;
           meal.hp -= atkOf(eater.size);
           burst(meal.x, meal.y, '#d9473a', 4);
           schoolDefend(meal, eater);
@@ -1576,7 +1624,7 @@
             if (!meal.pod) r.npcEaten++;
             burst(meal.x, meal.y, meal.sp.col || '#ffffff', 4);
             dropChum(meal);
-            if (eater.ally) allyCredit(meal);
+            if (eater.ally && podEdible(meal)) allyCredit(meal);
           }
         }
       });
@@ -1918,11 +1966,11 @@
         ctx.save(); ctx.strokeStyle = '#5fd0c0'; ctx.lineWidth = 2 / cam.scale; ctx.setLineDash([6 / cam.scale, 5 / cam.scale]);
         ctx.beginPath(); ctx.arc(e.x, e.y, len * 0.6, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
       }
-      if (e.isPlayer || e.sp.kind === 'food' || e.sp.kind === 'harmless') return;
+      if (e.isPlayer || (e.sp.kind === 'food' && !e.big) || e.sp.kind === 'harmless') return;
       // Readable at a glance: coral = can hurt you, mint = you can eat it.
       // v0.13: kept as screen points and drawn after the ink toning, so they keep their colours in every look.
       var danger = canHurt(e.sp) && e.size >= run.size * 1.1;
-      var edible = !danger && run.size >= e.size * 1.15 && e.size >= run.size * edibleMin();
+      var edible = e.big ? canEatFood(e) : !danger && run.size >= e.size * 1.15 && e.size >= run.size * edibleMin();
       if (!danger && !edible) return;
       marks.push({ x: CW / 2 + (e.x - cam.x) * cam.scale, y: CH / 2 + (e.y - len * 0.65 - 22 / cam.scale - cam.y) * cam.scale, c: danger ? '#ff7a6b' : '#7fd8a8' });
     });
@@ -2078,7 +2126,7 @@
     $('size-fill').style.width = (pct * 100).toFixed(1) + '%';
     $('size-text').textContent = r.info.n >= 20
       ? 'Score ' + scoreOf(r) + ' · Size ' + r.size.toFixed(1)
-      : 'Size ' + r.size.toFixed(1) + ' / ' + Math.round(r.goal);
+      : 'Size ' + r.size.toFixed(expScale() >= 8 ? 2 : 1) + ' / ' + Math.round(r.goal);
     $('ally-cost').textContent = allyCost();
     $('attack-text').textContent = (r.cmdCd || 0) > 0 ? 'Ready in ' + Math.ceil(r.cmdCd) + 's' : 'Attack';
     $('hud-lives').textContent = '❤️'.repeat(r.lives) || '—';
@@ -2577,12 +2625,12 @@
         var dx = dxW(o.x, r.x), dy = o.y - r.y;
         if (dx * dx + dy * dy > rad * rad) return;
         var sp = o.sp, food = sp.kind === 'food';
-        var edible = food ? r.info.n <= FOOD_LAST_LEVEL && P >= o.size * 1.15
+        var edible = food ? canEatFood(o)
           : sp.kind !== 'harmless' && !sp.sting && sp.id !== own && o.size >= P * edibleMin() && o.size <= P * 0.87;
         // What can bite you: any fish that can bite does (fights, v0.10); a threat can also hunt or lock on.
         var danger = (canBite(sp) && sp.id !== own && atkOf(o.size) >= 2 && o.size > P * 0.9) || isThreat(o, P) || o.locked;
         if (!o.uid) o.uid = ++uidSeq;   // a stable name, so the bot can stay on one target
-        out.push({ id: o.uid, dx: dx, dy: dy, size: o.size, edible: edible, food: food, gain: edible && !sp.spiky ? mealGain(o) : 0, hp: o.hp, danger: danger, sting: !!sp.sting, locked: !!o.locked,
+        out.push({ id: o.uid, dx: dx, dy: dy, size: o.size, edible: edible, food: food, chum: sp === CHUM, gain: edible && !sp.spiky ? mealGain(o) : 0, hp: o.hp, danger: danger, sting: !!sp.sting, locked: !!o.locked,
           spiky: !!sp.spiky, len: lenFor(o.size, sp.shape) });
       });
       return { t: r.t, level: r.info.n, size: P, y: r.y, bed: bedY(r.x), goal: r.goal, hp: r.hp, maxHp: r.maxHp, stamina: r.stamina, lives: r.lives,
@@ -2613,6 +2661,51 @@
       run.npcs.push(f);
       testFish = f;
     },
+    // Test hooks. A still test fish of a chosen size at dx from you (and dy), optionally a chunk of chum or an ally of yours.
+    debugPlace: function (o) {
+      if (!run || mode !== 'play') return null;
+      var x = wrapX(run.x + (o.dx || 0)), y = run.y + (o.dy || 0);
+      if (o.ally) {
+        spawnPod(true);
+        var a = run.npcs[run.npcs.length - 1];
+        a.x = x; a.y = y; a.uid = ++uidSeq;
+        return a.uid;
+      }
+      var sp = o.food ? CHUM : { id: o.own ? playerDesc().id : 'test', name: 'Test fish', tier: run.info.n, kind: 'prey', temper: 'docile', shape: 'round', size: o.size, speed: 0, col: '#8a8a8a' };
+      var f = { sp: sp, x: x, y: y, vx: 0, vy: 0, size: o.size, big: o.big, spd: 0, facing: 1, t: 0, anchor: { x: x, y: y }, tgt: null, tT: 0,
+        cool: 0, lunge: 0, lx: 0, ly: 0, locked: false, lockT: 0, dead: false, hp: o.food ? 1 : maxHpOf(o.size), maxHp: o.food ? 1 : maxHpOf(o.size), biteT: o.biteT || 0, arrive: 0, uid: ++uidSeq };
+      run.npcs.push(f);
+      return f.uid;
+    },
+    // Runs one rule alone with the rest of the sea taken out: 'meal' (what you would get), 'contact' (your own eating), or
+    // 'refill' (the spawner
+    // alone), or 'step' (updates with only the listed fish in the sea, so allies hunt and fight without chance meetings).
+    debugTrial: function (o) {
+      if (!run || mode !== 'play') return null;
+      var r = run, byId = function (id) { return r.npcs.filter(function (n) { return n.uid === id; })[0]; };
+      if (o.what === 'meal') return mealGain(byId(o.id));
+      var size = r.size, i;
+      if (o.what === 'contact') {
+        r.biteT = 0;
+        var f = byId(o.id), hp = f.hp;
+        checkContact(f);
+        var out = { ate: f.dead, bit: f.hp < hp, gain: r.size - size };
+        if (!o.keep) f.dead = true;
+        return out;
+      }
+      if (o.what === 'refill') {   // the spawner alone, as if many refills had passed
+        for (i = 0; i < o.times; i++) fillPopulations(false);
+        return census();
+      }
+      var keep = o.ids.map(byId);
+      r.npcs = keep.slice();
+      r.spawnT = 1e9; r.inv = 1e9; r.calmT = 0; r.cmd = null;
+      for (i = 0; i < o.steps; i++) {
+        keep.forEach(function (n) { if (o.hold && !n.pod) { n.vx = n.vy = 0; } });
+        update(1 / 30);
+      }
+      return { gain: r.size - size, fish: keep.map(function (n) { return { dead: !!n.dead, hurt: n.hp < n.maxHp }; }) };
+    },
     // Test hooks. debugSetSize skips the calm, so a check can set any size; debugGrow goes through the calm rules.
     debugSetSize: function (s) { if (run && mode === 'play') { run.size = s; while (run && mode === 'play' && run.info.n < 20 && run.size >= run.goal) { run.calmT = 0; checkGrowth(); } } },
     debugGrow: function (s) { if (run && mode === 'play') { run.size = s; checkGrowth(); } },
@@ -2624,7 +2717,7 @@
       r.npcs.forEach(function (o) {
         if (o.dead || o.pod || o.arrive > 0) return;
         var sp = o.sp, ok;
-        if (sp.kind === 'food') ok = r.info.n <= FOOD_LAST_LEVEL && r.size >= o.size * 1.15;
+        if (sp.kind === 'food') ok = canEatFood(o);
         else ok = sp.kind !== 'harmless' && !sp.sting && sp.id !== own && o.size >= r.size * edibleMin() && o.size <= r.size * 0.87;
         if (!ok) return;
         var d = distW(o, r);
