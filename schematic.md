@@ -35,7 +35,7 @@ A game inside a fish tank that becomes the ocean. You start as a baby fish eatin
 
 ## Balance and looks (2026-11-21)
 
-These replace the older numbers below where they differ. Every knob is in `TUNING` in `js/species.js`.
+These replace the older numbers below where they differ. Since 2026-12-31 the meals a level needs double each level (`expFactor`), so the level times below no longer hold. Every knob is in `TUNING` in `js/species.js`.
 
 - **A fish meal** gives a quarter of the fish's size, but at least 1/5 of the level's span and at most 1/3 of it (levels 8-10: at least 1/7; level 20: 1/6). A level takes 3 to 5 fish meals, about half a minute.
 - **Level goals:** levels 1-4 need three times the base growth (the plankton levels); levels 5-20 need 0.915 of it, so the final goal is still 300.

@@ -3,6 +3,12 @@
 Every version the team can open, newest first. The version shows on the title screen and at the top of ⚙️ Settings. If you see a different version there than below, you are looking at an older copy.
 
 ## 0.12 — unreleased
+- **Each level now takes about twice as many meals as the one before** (family note). Level 1 is as before. Runs now end far earlier: bot games on Medium stopped around level 5.
+- Small fish swim in **bait balls** from level 3, bigger as you level up. A ball bunches up and turns together when you or a hunter comes near, and after you catch one the rest are harder to grab for a few seconds.
+- **Scuba divers and shipwrecks.** They are only there to look at, and go off with Settings → Background items.
+- Your school, allies and friends now eat only what you can, though they still bite back when attacked.
+- From level 5, big fish leave bigger chunks of chum that you can eat.
+- Level 9 has more open water.
 - **Settings → Look** (a drop-down near the top of ⚙️) picks how the sea looks. The choice is kept on the device.
   - **Realistic:** the new realistic fish and sea (the default).
   - **Pastel:** soft, light colours for fish and sea, firm outlines, big friendly eyes, no fine detail.
