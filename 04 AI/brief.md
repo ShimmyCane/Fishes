@@ -43,5 +43,6 @@ Waiting on a decision:
 
 - EXP needed doubling each level, or a 1-5 EXP cap per fish. Either would replace the current meal clamp.
 - Whether you may eat your own species (a friend was lost to other fish).
+- Level 9 feels too crowded (note of 2026-11-16): thin that level, or leave it to the Denser sea setting.
 - Whether Hard should be finishable.
 - The milestone art questions: frame budget on older iPads, what to build next.
