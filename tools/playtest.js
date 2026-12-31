@@ -6,6 +6,7 @@
 //   node tools/playtest.js allies     ally price rises with each buy and falls back when allies die
 //   node tools/playtest.js looks      every fish has a look and draws without an error
 //   node tools/playtest.js look       Settings → Look: four looks, saved, the dark look's short radar
+//   node tools/playtest.js scenery    divers and shipwrecks: placed, drawn in every look, off with Background items
 //   node tools/playtest.js seafull    every level has food and predators; small fish do not bite you
 //   node tools/playtest.js smoke [s]  play for s seconds (default 20) and report page errors
 //
@@ -612,6 +613,96 @@ async function backgroundItems(browser, url) {
   await p.close();
 }
 
+// Divers and shipwrecks (js/scenery.js): background items, scenery only.
+async function scenery(browser, url) {
+  const ctx = await startRun(browser, url, 0, 1024, 768);
+  const p = ctx.page;
+  const read = function () { return p.evaluate(function () { return window.FishGame.debugScenery(); }); };
+  await p.waitForTimeout(600);
+  const first = await read();
+  check('a diver is on screen at the start of level 1', first.drawn.divers >= 1, 'drawn ' + first.drawn.divers + ' of ' + first.divers.length);
+  check('divers and shipwrecks are not creatures (nothing can eat or bite them)',
+    GAME_DATA.SPECIES.every(function (sp) { return !/^(diver|wreck|shipwreck)$/.test(sp.shape); }), 'no species has a diver or wreck shape');
+  await p.waitForTimeout(1500);
+  const later = await read();
+  check('divers swim', Math.abs(later.divers[0].x - first.divers[0].x) > 5, 'x ' + first.divers[0].x.toFixed(0) + ' -> ' + later.divers[0].x.toFixed(0));
+
+  // Levels 1 and 20: visit a wreck and a diver; check they are drawn, the wreck is on the bed and divers are in the water.
+  for (const size of [0, 400]) {
+    if (size) await p.evaluate(function (s) { window.FishGame.debugSetSize(s); }, size);
+    await p.waitForTimeout(300);
+    const s = await read();
+    const where = await p.evaluate(function (s) {
+      const g = window.FishGame;
+      return { level: g.state().level, H: g.state().H,
+        off: Math.max.apply(null, s.wrecks.map(function (w) { return Math.abs(w.y - g.bedAt(w.x)); })),
+        wet: s.divers.every(function (d) { return d.y > g.surfAt(d.x) + 60 && d.y < g.bedAt(d.x) - 60; }) };
+    }, s);
+    check('level ' + where.level + ': shipwrecks lie on the seabed and divers are between surface and bed',
+      s.wrecks.length >= 1 && s.divers.length >= 3 && where.off < 100 && where.wet,
+      s.wrecks.length + ' wrecks (at most ' + where.off.toFixed(0) + ' from the bed line), ' + s.divers.length + ' divers');
+    await p.evaluate(function (w) { window.FishGame.debugMove(w.x, w.y - 120); }, s.wrecks[0]);
+    await p.waitForTimeout(400);
+    const atWreck = (await read()).drawn.wrecks;
+    const d = (await read()).divers[1];
+    await p.evaluate(function (d) { window.FishGame.debugMove(d.x, d.y); }, d);
+    await p.waitForTimeout(300);
+    const atDiver = (await read()).drawn.divers;
+    check('level ' + where.level + ': a shipwreck and a diver are drawn when you visit them', atWreck >= 1 && atDiver >= 1,
+      'wrecks drawn ' + atWreck + ', divers drawn ' + atDiver);
+  }
+
+  // Each look paints both, in its own colours, without an error; and the cost of drawing one of each.
+  const art = await p.evaluate(function () {
+    const c = document.createElement('canvas'); c.width = 800; c.height = 600; const g = c.getContext('2d');
+    const bed = function () { return 500; };
+    const list = window.FishScenery.make({ W: 2400, H: 2000 }, bed);
+    list.wrecks = [Object.assign(list.wrecks[0], { x: 400, y: 500, angle: 0 })];
+    list.divers = [Object.assign(list.divers[0], { x0: 400, y0: 200 })];
+    const out = {};
+    ['real', 'pastel', 'ink', 'dark'].forEach(function (look) {
+      const env = { look: look, t: 0, scale: 1, camX: 400, camY: 300, halfW: 400, halfH: 300, viewX: function (x) { return x; }, bedY: bed,
+        surfY: function () { return 0; }, darkness: function () { return look === 'dark' ? 0.6 : 0; },
+        hexMix: function (a, b, t) { return '#' + [1, 3, 5].map(function (i) { return ('0' + Math.round(parseInt(a.substr(i, 2), 16) * (1 - t) + parseInt(b.substr(i, 2), 16) * t).toString(16)).slice(-2); }).join(''); } };
+      const sum = function () { const d = g.getImageData(0, 0, 800, 600).data; let n = 0, v = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 200) { n++; v += d[i] + d[i + 1] + d[i + 2]; } return { n: n, mean: Math.round(v / 3 / Math.max(1, n)) }; };
+      g.clearRect(0, 0, 800, 600); window.FishScenery.drawWrecks(g, list, env); const w = sum();
+      g.clearRect(0, 0, 800, 600); window.FishScenery.drawDivers(g, list, env); const dv = sum();
+      const t0 = performance.now();
+      for (let i = 0; i < 200; i++) { window.FishScenery.drawWrecks(g, list, env); window.FishScenery.drawDivers(g, list, env); }
+      g.getImageData(0, 0, 1, 1);
+      out[look] = { wreck: w, diver: dv, ms: (performance.now() - t0) / 200 };
+    });
+    return out;
+  });
+  const looks = Object.keys(art);
+  check('all four looks paint a shipwreck and a diver', looks.every(function (k) { return art[k].wreck.n > 5000 && art[k].diver.n > 800; }),
+    looks.map(function (k) { return k + ': wreck ' + art[k].wreck.n + 'px tone ' + art[k].wreck.mean + ', diver ' + art[k].diver.n + 'px'; }).join('; '));
+  check('the dark look shades them', art.dark.wreck.mean < art.real.wreck.mean, 'tone ' + art.dark.wreck.mean + ' against ' + art.real.wreck.mean);
+  check('one shipwreck and one diver cost under 2 ms a frame', looks.every(function (k) { return art[k].ms < 2; }),
+    looks.map(function (k) { return k + ' ' + art[k].ms.toFixed(2) + ' ms'; }).join(', '));
+
+  await p.click('#gear');
+  await p.waitForTimeout(300);
+  await p.evaluate(function () { document.querySelectorAll('#panel details').forEach(function (d) { d.open = true; }); });
+  const listed = await p.evaluate(function () { return document.querySelector('#bg-fold .bg-list').textContent; });
+  check('Settings → Background items lists the divers and shipwrecks', /scuba/i.test(listed) && /shipwreck|wreck/i.test(listed));
+  await p.click('#bg-toggle');
+  await p.click('#panel-close');
+  await p.waitForTimeout(400);
+  const off = await read();
+  check('background items off: no divers or shipwrecks are drawn', off.drawn.wrecks === 0 && off.drawn.divers === 0, JSON.stringify(off.drawn));
+  await p.click('#gear');
+  await p.click('#bg-toggle');
+  await p.click('#panel-close');
+  await p.evaluate(function (d) { window.FishGame.debugMove(d.x, d.y); }, (await read()).divers[1]);
+  await p.waitForTimeout(400);
+  const on = await read();
+  check('background items on again: they are back', on.drawn.divers >= 1, JSON.stringify(on.drawn));
+  const errs = await p.evaluate(function () { return window.FishGame.loopErrors(); });
+  check('no page errors (scenery)', ctx.errors.length === 0 && errs.length === 0, ctx.errors.concat(errs).join(' | '));
+  await p.close();
+}
+
 // Creatures (v0.11): turtles, crabs, jellyfish and gulls live in the sea. Jellyfish sting, crabs stay on the bed.
 async function creatures(browser, url) {
   const ctx = await startRun(browser, url, 0, 1024, 768);
@@ -942,10 +1033,11 @@ async function smoke(browser, url, seconds) {
     if (which === 'all' || which === 'buttons') await buttonsAndMap(browser, url);
     if (which === 'all' || which === 'smooth') await smoothness(browser, url);
     if (which === 'all' || which === 'looks') await looks(browser, url);
+    if (which === 'all' || which === 'scenery') await scenery(browser, url);
     if (which === 'all' || which === 'look') await lookChoice(browser, url);
     if (which === 'all' || which === 'seafull') await seaFull(browser, url);
     if (which === 'all' || which === 'smoke') await smoke(browser, url, which === 'smoke' ? secs : 10);
-    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
+    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'scenery', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
   } catch (e) {
     check('harness error', false, e.message.split('\n')[0]);
   } finally {
