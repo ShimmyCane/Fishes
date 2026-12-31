@@ -532,6 +532,7 @@
     r.birds = makeBirds(r.info);
     r.flora = makeFlora(r.info);
     r.reef = makeReef(r.info);
+    r.scenery = FishScenery.make(r.info, bedY);   // divers and shipwrecks (js/scenery.js)
     syncForest();
     r.vx = 0;
     r.vy = 0;
@@ -1890,9 +1891,14 @@
     drawRays(run.info.zone, t);
     drawSurface();
     drawSeabed(run.info.zone, t);
+    // Background items: shipwrecks behind the plants, divers behind the fish (js/scenery.js).
+    var deco = bgOn() ? { look: LOOK, t: run.t, scale: cam.scale, camX: cam.x, camY: cam.y, halfW: CW / 2 / cam.scale, halfH: CH / 2 / cam.scale,
+      viewX: viewX, bedY: bedY, surfY: surfY, darkness: darkness, hexMix: hexMix } : null;
+    if (deco) FishScenery.drawWrecks(ctx, run.scenery, deco); else run.scenery.drawn = { wrecks: 0, divers: 0 };
     drawFlora(t);
     (run.anemones || []).forEach(function (a) { drawAnemone(viewX(a.x), a.y, t); });
     drawBirds();
+    if (deco) FishScenery.drawDivers(ctx, run.scenery, deco);
 
     var list = run.npcs.slice();
     var playerVisible = !(run.inv > 0 && Math.floor(t * 10) % 2 === 0);
@@ -2156,6 +2162,7 @@
     run.birds = makeBirds(run.info);
     run.flora = makeFlora(run.info);
     run.reef = makeReef(run.info);
+    run.scenery = FishScenery.make(run.info, bedY);
     cam.x = run.x;
     cam.y = run.y;
     mode = 'play';
@@ -2655,6 +2662,8 @@
       pool.forEach(function (sp, i) { out[sp.id] = { share: +(ws[i] / total).toFixed(3), build: sp.build || 'all-round', atk: sp.atk || 1, spd: sp.spd || 1, hp: sp.hp || 1 }; });
       return out;
     },
+    // Read-only: where the divers and shipwrecks are, and how many were drawn in the last frame.
+    debugScenery: function () { return run && run.scenery ? JSON.parse(JSON.stringify(run.scenery)) : null; },
     loopErrors: function () { return errorLog.slice(); },
     bedAt: function (x) { return run ? bedY(x) : null; },
     surfAt: function (x) { return run ? surfY(x) : null; },
