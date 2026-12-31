@@ -7,6 +7,7 @@
 //   node tools/playtest.js looks      every fish has a look and draws without an error
 //   node tools/playtest.js look       Settings → Look: four looks, saved, the dark look's short radar
 //   node tools/playtest.js seafull    every level has food and predators; small fish do not bite you
+//   node tools/playtest.js baitballs  bait balls grow with level, tighten near danger, stay edible
 //   node tools/playtest.js smoke [s]  play for s seconds (default 20) and report page errors
 //
 // Needs Playwright. In this environment it is preinstalled; the script looks in the global
@@ -867,6 +868,83 @@ async function seaFull(browser, url) {
   await p.close();
 }
 
+// Bait balls: they grow with level, stay edible, draw together near danger, do not bite, and can still be eaten.
+async function baitBalls(browser, url) {
+  const ctx = await startRun(browser, url, 0, 1024, 768);
+  const p = ctx.page;
+  const balls = function () { return p.evaluate(function () { return window.FishGame.debugBalls(); }); };
+  const setLevel = async function (n) {
+    await p.evaluate(function (g) { window.FishGame.debugSetSize(g); }, GAME_DATA.GOALS[n - 2] + 0.5);
+    await p.waitForTimeout(8000);   // the calm, then a few refills
+    // A ball only grows off the screen: swim half the sea away and let it fill.
+    await p.evaluate(function () { const g = window.FishGame, t = g.state(); g.debugMove(t.px + t.W / 2, t.player.y); });
+    await p.waitForTimeout(4000);
+  };
+  await p.evaluate(function () { localStorage.setItem('fish_difficulty', 'calm'); });
+  await p.reload(); await p.click('#btn-play'); await p.waitForTimeout(300);
+  const l1 = await balls();
+  check('no bait balls on level 1', l1.target === 0 && l1.balls.length === 0, 'balls ' + l1.balls.length);
+  const rows = [];
+  let grows = true, edible = true, last = 0;
+  for (const n of [4, 9, 15, 19]) {
+    await setLevel(n);
+    const b = await balls();
+    const sizes = b.balls.map(function (q) { return q.n; });
+    const big = sizes.length ? Math.max.apply(null, sizes) : 0;
+    rows.push('L' + n + ' target ' + b.target + ' balls ' + b.balls.map(function (q) { return q.n + ' ' + q.species; }).join(' + '));
+    if (b.balls.length < 1 || b.target <= last || big < b.target * 0.7) grows = false;   // predators thin a ball between top-ups
+    last = b.target;
+    b.balls.forEach(function (q) { if (q.minSize < b.size * b.floor * 0.99 || q.maxSize > b.size * 0.87) edible = false; });
+  }
+  check('bait balls hold more fish at larger levels', grows, rows.join('; '));
+  check('every fish in a bait ball is a size you can eat (levels 4, 9, 15, 19)', edible);
+  // Fast-forward a minute so the sea is full, then count the fish.
+  const fish = await p.evaluate(function () { const g = window.FishGame; g.debugSim(true); g.debugStep(0.05, 1200); const n = g.state().census.fish; g.debugSim(false); return n; });
+  const want = (GAME_DATA.TUNING.fishBase + GAME_DATA.TUNING.fishPerLevel * 19) * 12;
+  check('bait balls do not add much to the number of fish (within 10% of the quota)', fish <= want * 1.1, 'fish ' + fish + ', quota ' + want);
+
+  // Danger: keep your distance, then come close.
+  await setLevel(19);
+  const hold = async function (dx, ms) {
+    for (let t = 0; t < ms; t += 100) {
+      await p.evaluate(function (d) { const b = window.FishGame.debugBalls().balls[0]; if (b) window.FishGame.debugMove(b.x - d, b.y); }, dx);
+      await p.waitForTimeout(100);
+    }
+    return (await balls()).balls[0];
+  };
+  let calm, near;
+  for (let tries = 0; tries < 4; tries++) {   // a passing hunting fish can alert the "calm" ball: try a fresh one
+    await p.evaluate(function () { window.FishGame.debugSpawnBall(3000); });
+    calm = await hold(3000, 6000);
+    near = await hold(700, 3000);
+    if (!calm.alert) break;
+  }
+  check('a bait ball draws in and turns together when you come near',
+    !calm.alert && near.alert && near.spread < calm.spread * 0.8 && near.aligned > 0.6 && near.miss > 0,
+    'spread (fish lengths) ' + calm.spread.toFixed(2) + ' -> ' + near.spread.toFixed(2) + ', heading alignment ' + near.aligned.toFixed(2) + ', miss chance ' + near.miss.toFixed(2) + ', alert ' + calm.alert + ' -> ' + near.alert);
+
+  // Swim in the middle of it: ball fish never bite you, and you can still eat them.
+  await p.evaluate(function () { localStorage.setItem('fish_difficulty', 'medium'); });
+  await p.reload(); await p.click('#btn-play'); await p.waitForTimeout(300);
+  await setLevel(9);
+  await p.evaluate(function () { window.FishGame.debugSpawnBall(100); });
+  const read = function () {
+    return p.evaluate(function () { const s = window.FishGame.debugStats(), b = window.FishGame.debugBalls().balls[0];
+      const by = {}; if (b) by[b.species] = 0;
+      return { caught: window.FishGame.debugBalls().caught, species: b && b.species, n: b ? b.n : 0, miss: b ? b.miss : 0, dmg: (window.FishData.SPECIES.filter(function (x) { return b && x.id === b.species; }).map(function (x) { return s.stats.dmgBy[x.name] || 0; })[0]) || 0 }; });
+  };
+  const before = await read();
+  let after = before, secs = 0;
+  // Bites miss and a fish takes a few, so keep at it until one is caught (25 s at most).
+  while (secs < 25 && after.caught === before.caught) { await hold(0, 1000); secs++; after = await read(); }
+  check('you can still eat fish from a bait ball, and they do not bite you', after.caught > before.caught && after.dmg === before.dmg,
+    'caught one after ' + secs + ' s, ' + before.species + ' ball ' + before.n + ' -> ' + after.n + ', caught from balls ' + before.caught + ' -> ' + after.caught + ', damage from them ' + (after.dmg - before.dmg));
+  check('after you catch one, most bites on that ball miss for a while', after.miss >= 0.9, 'miss chance ' + before.miss.toFixed(2) + ' -> ' + after.miss.toFixed(2));
+  await p.evaluate(function () { localStorage.removeItem('fish_difficulty'); });
+  check('no page errors (bait balls)', ctx.errors.length === 0, ctx.errors.join(' | '));
+  await p.close();
+}
+
 // v0.13 Settings → Look: four looks; the choice is saved; each draws without an error; the dark look's radar is short
 // in the deep and unlimited near the surface on an early level.
 async function lookChoice(browser, url) {
@@ -944,8 +1022,9 @@ async function smoke(browser, url, seconds) {
     if (which === 'all' || which === 'looks') await looks(browser, url);
     if (which === 'all' || which === 'look') await lookChoice(browser, url);
     if (which === 'all' || which === 'seafull') await seaFull(browser, url);
+    if (which === 'all' || which === 'baitballs') await baitBalls(browser, url);
     if (which === 'all' || which === 'smoke') await smoke(browser, url, which === 'smoke' ? secs : 10);
-    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
+    if (!['all', 'layout', 'allies', 'fights', 'camera', 'density', 'life', 'creatures', 'pacing', 'allystay', 'settings', 'calm', 'calmlevels', 'schoolforms', 'harmless', 'background', 'friends', 'edible', 'evolution', 'notes', 'growth', 'schoolcap', 'buttons', 'smooth', 'looks', 'look', 'seafull', 'baitballs', 'smoke'].includes(which)) { console.log('unknown check: ' + which); process.exitCode = 2; }
   } catch (e) {
     check('harness error', false, e.message.split('\n')[0]);
   } finally {
